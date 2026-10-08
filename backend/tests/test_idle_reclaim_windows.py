@@ -139,6 +139,13 @@ def test_continuous_five_minute_samples_warn_once_then_recheck_and_reclaim(recla
     assert len(warnings) == 1
     assert warnings[0].created_at == START + timedelta(minutes=warning_minute)
     assert warnings[0].container_name == "idle-container"
+    deadline = START + timedelta(hours=hours)
+    assert warnings[0].title == "GPU 低占用回收预警"
+    assert warnings[0].message == (
+        "容器 idle-container 的 GPU 持续低占用。"
+        f"若持续低占用，预计于 {deadline:%Y-%m-%d %H:%M:%S} 后回收；workspace 将保留。"
+    )
+    reclaim.notify.assert_called_once_with(f"【Lab-GPU】{warnings[0].message}")
     assert reclaim.row().gpu_idle_stage_mask == 31
     assert reclaim.row().gpu_idle_warned_at == warnings[0].created_at
     reclaim.sample_until(end - 5, start=warning_minute + 5, metrics=metrics)
@@ -166,8 +173,12 @@ def test_continuous_five_minute_samples_warn_once_then_recheck_and_reclaim(recla
     assert len(successes) == 1
     assert successes[0].container_name == "idle-container"
     assert successes[0].created_at == row.removed_at
+    assert successes[0].message == "容器 idle-container 已自动销毁，工作区保留。"
     assert reclaim.notify.call_count == 2
-    assert "已立即停止并销毁" in reclaim.notify.call_args.args[0]
+    reclaim.notify.assert_called_with(
+        "【Lab-GPU】容器 idle-container 因 GPU 持续低占用已回收，"
+        "已立即停止并销毁，宿主机 workspace 已保留。"
+    )
     reclaim.tick(end + 5)
     assert len(reclaim.notifications("gpu_idle_reclaimed")) == 1
     reclaim.delete.assert_called_once()

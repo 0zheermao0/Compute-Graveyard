@@ -569,10 +569,8 @@ def _reclaim_idle_gpu_containers_locked(sampled_inventories=None):
                 if elapsed >= duration * 0.8 and (stage_mask & 15) == 15 and warned_at is None:
                     deadline = low_since + duration
                     message = (
-                        f"容器 {container.name} 的全部分配 GPU 在 10%、30%、50%、80% 观察阶段持续异常："
-                        f"利用率低于 {settings.idle_gpu_util_threshold_percent}% 且显存占用低于 "
-                        f"{settings.idle_gpu_memory_threshold_percent}%，或显存已占用且采样值不变、利用率为 0。"
-                        f"若持续异常，将于 {deadline:%Y-%m-%d %H:%M:%S} 后复核并回收；workspace 将保留。"
+                        f"容器 {container.name} 的 GPU 持续低占用。"
+                        f"若持续低占用，预计于 {deadline:%Y-%m-%d %H:%M:%S} 后回收；workspace 将保留。"
                     )
                     event_key = f"gpu-idle-warning-{container.id}-{low_since.isoformat()}"
                     if not db.query(UserNotificationModel).filter(
@@ -581,7 +579,7 @@ def _reclaim_idle_gpu_containers_locked(sampled_inventories=None):
                     ).first():
                         db.add(UserNotificationModel(
                             user_id=container.user_id, event_key=event_key,
-                            type="gpu_idle_warning", title="GPU 异常占用回收预警",
+                            type="gpu_idle_warning", title="GPU 低占用回收预警",
                             message=message, container_id=container.id,
                             container_name=container.name, created_at=now,
                         ))
@@ -647,7 +645,7 @@ def _reclaim_idle_gpu_containers_locked(sampled_inventories=None):
                         notification_type="gpu_idle_reclaimed",
                     )
                 if result.success:
-                    _send_notify(f"【Lab-GPU】容器 {original_name} 因 {reason}，已立即停止并销毁，宿主机 workspace 已保留。")
+                    _send_notify(f"【Lab-GPU】容器 {original_name} 因 GPU 持续低占用已回收，已立即停止并销毁，宿主机 workspace 已保留。")
                 else:
                     logger.error("GPU 低利用容器 %s 销毁失败: %s", original_name, result.error)
             except Exception as exc:
