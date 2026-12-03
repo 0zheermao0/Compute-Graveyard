@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { fetcher } from "../api/client";
 import AdminUsersPanel from "../components/AdminUsersPanel";
+import { AdminBatchJobsPanel, AdminGpuModesPanel } from "../components/AdminGpuModesPanel";
 import "./Admin.css";
 import "./AdminWorkspace.css";
 
@@ -29,6 +30,7 @@ export interface User {
   created_at: string;
   disk_quota_bytes: number;
   max_gpus_per_user: number;
+  max_memory_gb?: number | null;
   reputation_score: number;
   disk_usage_bytes: number;
   disk_quota_blocked: boolean;
@@ -51,6 +53,7 @@ interface Container {
   id: number;
   name: string;
   gpu_ids: string;
+  mem_limit_gb?: number | null;
   ssh_port: number;
   extra_ports?: Record<string, number> | null;
   status: string;
@@ -63,6 +66,7 @@ interface Container {
 }
 
 interface SystemSettings {
+  max_containers: number;
   cpu_mem_gb: number;
   gpu_mem_gb_per_gpu: number;
   max_gpu_sharing_users: number;
@@ -82,6 +86,14 @@ interface SystemSettings {
   reputation_tier1_max_days: number;
   reputation_tier2_threshold: number;
   reputation_tier2_max_days: number;
+  reputation_tier3_threshold: number;
+  reputation_tier3_max_days: number;
+  batch_default_timeout_hours: number;
+  batch_max_timeout_hours: number;
+  batch_max_queued_jobs_per_user: number;
+  batch_max_running_jobs_per_user: number;
+  batch_mem_gb_per_gpu: number;
+  batch_allowed_images: string;
 }
 
 interface GPUInfo {
@@ -155,6 +167,7 @@ const emptyNodeDraft: NodeDraft = {
 };
 
 const defaultSettings: SystemSettings = {
+  max_containers: 8,
   cpu_mem_gb: 8,
   gpu_mem_gb_per_gpu: 32,
   max_gpu_sharing_users: 4,
@@ -174,6 +187,14 @@ const defaultSettings: SystemSettings = {
   reputation_tier1_max_days: 5,
   reputation_tier2_threshold: 10,
   reputation_tier2_max_days: 3,
+  reputation_tier3_threshold: 20,
+  reputation_tier3_max_days: 1,
+  batch_default_timeout_hours: 24,
+  batch_max_timeout_hours: 72,
+  batch_max_queued_jobs_per_user: 5,
+  batch_max_running_jobs_per_user: 2,
+  batch_mem_gb_per_gpu: 32,
+  batch_allowed_images: "",
 };
 
 const reputationFields = [
@@ -186,6 +207,8 @@ const reputationFields = [
   { key: "reputation_tier1_max_days", label: "第一档申请期限上限", unit: "天" },
   { key: "reputation_tier2_threshold", label: "第二档分数阈值", unit: "分" },
   { key: "reputation_tier2_max_days", label: "第二档申请期限上限", unit: "天" },
+  { key: "reputation_tier3_threshold", label: "第三档分数阈值", unit: "分" },
+  { key: "reputation_tier3_max_days", label: "第三档申请期限上限", unit: "天" },
 ] as const;
 
 const GIB = 1024 ** 3;
@@ -362,13 +385,20 @@ export default function Admin() {
   const [gpuQuotaDrafts, setGpuQuotaDrafts] = useState<Record<number, string>>(
     {},
   );
+  const [memoryQuotaDrafts, setMemoryQuotaDrafts] = useState<
+    Record<number, string>
+  >({});
   const [reputationDrafts, setReputationDrafts] = useState<Record<number, string>>({});
   const [reputationSaving, setReputationSaving] = useState<number | null>(null);
   const reputationLock = useRef(false);
   const [quotaSaving, setQuotaSaving] = useState<number | null>(null);
   const [gpuQuotaSaving, setGpuQuotaSaving] = useState<number | null>(null);
+  const [memoryQuotaSaving, setMemoryQuotaSaving] = useState<number | null>(
+    null,
+  );
   const [quotaRefreshing, setQuotaRefreshing] = useState<number | null>(null);
   const [isMaster, setIsMaster] = useState(false);
+  const [nodeRole, setNodeRole] = useState<string>("standalone");
   const [nodes, setNodes] = useState<ComputeNode[]>([]);
   const [nodeInventories, setNodeInventories] = useState<
     Record<string, NodeInventoryResult>
@@ -416,6 +446,7 @@ export default function Admin() {
   const loadUsers = async (reset?: {
     diskUserId?: number;
     gpuUserId?: number;
+    memoryUserId?: number;
     reputationUserId?: number;
   }) => {
     const requestId = ++usersRequestRef.current;
@@ -464,6 +495,24 @@ export default function Admin() {
             dirty && reset?.gpuUserId !== user.id
               ? current[user.id]
               : user.max_gpus_per_user.toString();
+          return drafts;
+        }, {}),
+      );
+      setMemoryQuotaDrafts((current) =>
+        data.reduce<Record<number, string>>((drafts, user) => {
+          const oldUser = previous.get(user.id);
+          const oldStr =
+            oldUser?.max_memory_gb != null ? String(oldUser.max_memory_gb) : "";
+          const nextStr =
+            user.max_memory_gb != null ? String(user.max_memory_gb) : "";
+          const dirty =
+            oldUser &&
+            current[user.id] !== undefined &&
+            current[user.id] !== oldStr;
+          drafts[user.id] =
+            dirty && reset?.memoryUserId !== user.id
+              ? current[user.id]
+              : nextStr;
           return drafts;
         }, {}),
       );
@@ -562,7 +611,9 @@ export default function Admin() {
     let active = true;
     fetcher<{ role: string }>("/health")
       .then((health) => {
-        if (!active || health.role !== "master") return;
+        if (!active) return;
+        setNodeRole(health.role || "standalone");
+        if (health.role !== "master") return;
         setIsMaster(true);
         loadNodes().catch((e) => {
           if (active)
@@ -849,8 +900,37 @@ export default function Admin() {
     }
   };
 
+  const handleSaveMemoryQuota = async (userId: number, resetToGlobal = false) => {
+    const raw = resetToGlobal ? "" : (memoryQuotaDrafts[userId] ?? "").trim();
+    let payloadLimit: number | null = null;
+    if (raw !== "") {
+      const limit = Number(raw);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1024) {
+        pushToast("内存上限必须为 1–1024 GB 的整数，或留空沿用全局策略", "error");
+        return;
+      }
+      payloadLimit = limit;
+    }
+    setMemoryQuotaSaving(userId);
+    try {
+      await fetcher(`/admin/users/${userId}/memory-quota`, {
+        method: "PUT",
+        body: JSON.stringify({ max_memory_gb: payloadLimit }),
+      });
+      await loadUsers({ memoryUserId: userId });
+      pushToast(
+        payloadLimit === null ? "容器内存上限已恢复为全局策略" : "容器内存上限已更新",
+        "success",
+      );
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "容器内存上限更新失败", "error");
+    } finally {
+      setMemoryQuotaSaving(null);
+    }
+  };
+
   const handleSaveReputation = async (userId: number, reset = false) => {
-    if (reputationLock.current || quotaSaving !== null || gpuQuotaSaving !== null || quotaRefreshing !== null) return;
+    if (reputationLock.current || quotaSaving !== null || gpuQuotaSaving !== null || memoryQuotaSaving !== null || quotaRefreshing !== null) return;
     const value = reset ? "0" : reputationDrafts[userId];
     const score = Number(value);
     if (value === undefined || value.trim() === "" || !Number.isSafeInteger(score) || score < 0 || score > 2 ** 31 - 1) {
@@ -896,14 +976,15 @@ export default function Admin() {
       pushToast("信誉分策略必须填写 0–2147483647 之间的整数", "error");
       return;
     }
-    if (settingsDraft.reputation_tier2_threshold <= settingsDraft.reputation_tier1_threshold) {
-      pushToast("第二档阈值必须严格大于第一档阈值", "error");
+    if (settingsDraft.reputation_tier2_threshold <= settingsDraft.reputation_tier1_threshold || settingsDraft.reputation_tier3_threshold <= settingsDraft.reputation_tier2_threshold) {
+      pushToast("各档阈值必须严格递增", "error");
       return;
     }
     const days1 = settingsDraft.reputation_tier1_max_days;
     const days2 = settingsDraft.reputation_tier2_max_days;
-    if (days1 < 1 || days1 > 7 || days2 < 1 || days2 > 7 || days2 > days1) {
-      pushToast("申请期限须为 1–7 天，第二档不得大于第一档", "error");
+    const days3 = settingsDraft.reputation_tier3_max_days;
+    if (days1 < 1 || days1 > 7 || days2 < 1 || days2 > days1 || days3 < 1 || days3 > days2) {
+      pushToast("申请期限须为 1–7 天，各档期限不得递增", "error");
       return;
     }
     setSettingsSaving(true);
@@ -926,6 +1007,49 @@ export default function Admin() {
   const settingsDirty = Object.entries(settingsDraft).some(
     ([key, value]) => value !== settings[key as keyof SystemSettings],
   );
+  const reputationThresholdsValid =
+    Number.isSafeInteger(settingsDraft.reputation_tier1_threshold) &&
+    Number.isSafeInteger(settingsDraft.reputation_tier2_threshold) &&
+    settingsDraft.reputation_tier1_threshold >= 0 &&
+    settingsDraft.reputation_tier2_threshold > settingsDraft.reputation_tier1_threshold &&
+    Number.isSafeInteger(settingsDraft.reputation_tier3_threshold) &&
+    settingsDraft.reputation_tier3_threshold > settingsDraft.reputation_tier2_threshold;
+  const reputationDaysValid =
+    Number.isSafeInteger(settingsDraft.reputation_tier1_max_days) &&
+    Number.isSafeInteger(settingsDraft.reputation_tier2_max_days) &&
+    settingsDraft.reputation_tier2_max_days >= 1 &&
+    settingsDraft.reputation_tier1_max_days <= 7 &&
+    settingsDraft.reputation_tier2_max_days <= settingsDraft.reputation_tier1_max_days &&
+    Number.isSafeInteger(settingsDraft.reputation_tier3_max_days) &&
+    settingsDraft.reputation_tier3_max_days >= 1 &&
+    settingsDraft.reputation_tier3_max_days <= settingsDraft.reputation_tier2_max_days;
+  const reputationInput = (
+    key: (typeof reputationFields)[number]["key"],
+    label: string,
+  ) => {
+    const isDays = key.endsWith("max_days");
+    return (
+      <div className="reputation-field">
+        <label htmlFor={`policy-${key}`}>{label}</label>
+        <div className="setting-input-wrap">
+          <input
+            id={`policy-${key}`}
+            type="number"
+            required
+            min={isDays ? 1 : 0}
+            max={isDays ? 7 : 2 ** 31 - 1}
+            step={1}
+            value={Number.isNaN(settingsDraft[key]) ? "" : settingsDraft[key]}
+            onChange={(e) => setSettingsDraft((s) => ({
+              ...s,
+              [key]: e.target.value === "" ? NaN : Number(e.target.value),
+            }))}
+          />
+          <span>{isDays ? "天" : "分"}</span>
+        </div>
+      </div>
+    );
+  };
   const runningContainers = containers.filter(
     (container) => container.status === "running",
   ).length;
@@ -998,12 +1122,12 @@ export default function Admin() {
       description: "运行状态与生命周期",
       icon: Boxes,
     },
-    ...(isMaster
+    ...(nodeRole !== "worker"
       ? [
           {
             id: "nodes",
-            title: "计算节点",
-            description: "连接健康与调度",
+            title: isMaster ? "节点与显卡" : "显卡模式",
+            description: isMaster ? "节点调度与单卡模式" : "抢占式 SSH / 排队任务",
             icon: Server,
           },
         ]
@@ -1104,9 +1228,10 @@ export default function Admin() {
         ))}
       </nav>
       <div className="admin-module-content">
-        <div id="admin-nodes" hidden={activeModule !== "nodes" || !isMaster}>
+        <div id="admin-nodes" hidden={activeModule !== "nodes" || nodeRole === "worker"}>
+          {nodeRole !== "worker" && <AdminGpuModesPanel onToast={pushToast} onConfirm={askConfirm} />}
           {isMaster && (
-            <section className="admin-section">
+            <section className="admin-section" style={{ marginTop: "1.25rem" }}>
               <div className="admin-module-heading">
                 <div>
                   <h2>计算节点</h2>
@@ -1457,7 +1582,7 @@ export default function Admin() {
             <div className="admin-module-heading">
               <div>
                 <h2>资源策略</h2>
-                <p>配置全局分配规则。个人磁盘和 GPU 上限请在用户管理中调整。</p>
+                <p>配置全局分配规则。个人磁盘、GPU 和内存上限请在用户管理中调整。</p>
               </div>
               <span
                 className={`admin-draft-badge ${settingsDirty ? "dirty" : ""}`}
@@ -1496,6 +1621,32 @@ export default function Admin() {
                   <SlidersHorizontal size={18} aria-hidden="true" />
                   <div>
                     内存与 GPU 共享<span>统一的容器资源分配标准</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="admin-max-containers">
+                    <strong>系统容器上限</strong>
+                    <span className="setting-desc">
+                      全部节点的容器总上限，包含已停止容器和待审批申请；达到上限后禁止新容器申请
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      type="number"
+                      min={1}
+                      max={2147483647}
+                      step={1}
+                      id="admin-max-containers"
+                      required
+                      value={settingsDraft.max_containers}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          max_containers: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>个</span>
                   </div>
                 </div>
                 <div className="setting-item">
@@ -1760,31 +1911,222 @@ export default function Admin() {
                     <span>仅管理员可见；分数越高，申请期限限制越严格</span>
                   </div>
                 </div>
-                <p className="setting-item-wide admin-reputation-policy-note">
-                  分数严格大于阈值时触发对应限制，第二档优先；未触发时沿用最长 7 天。
-                  初始分仅用于新用户，不改变已有用户分数。奖励减分最低降至 0。
-                </p>
-                {reputationFields.map(({ key, label, unit }) => (
-                  <div className="setting-item" key={key}>
-                    <label htmlFor={`policy-${key}`}><strong>{label}</strong></label>
-                    <div className="setting-input-wrap">
-                      <input
-                        id={`policy-${key}`}
-                        type="number"
-                        required
-                        min={unit === "天" ? 1 : 0}
-                        max={unit === "天" ? 7 : 2 ** 31 - 1}
-                        step={1}
-                        value={Number.isNaN(settingsDraft[key]) ? "" : settingsDraft[key]}
-                        onChange={(e) => setSettingsDraft((s) => ({
-                          ...s,
-                          [key]: e.target.value === "" ? NaN : Number(e.target.value),
-                        }))}
-                      />
-                      <span>{unit}</span>
+                <section className="reputation-policy setting-item-wide" aria-label="信誉分策略配置">
+                  <div className="reputation-section-heading">
+                    <div>
+                      <h3>申请期限限制</h3>
+                      <p>先设置期限规则，再配置影响分数的行为。</p>
+                    </div>
+                    <span className="reputation-badge">分数越高 · 限制越严</span>
+                  </div>
+                  <div className="reputation-tiers">
+                    <div className="reputation-tier reputation-tier-default">
+                      <span className="reputation-tier-label">默认档</span>
+                      <div className="reputation-default-days"><strong>7</strong> 天</div>
+                      <p>未触发限制时的最长申请期限</p>
+                      <div className="reputation-tier-range">
+                        {reputationThresholdsValid ? `信誉分 ≤ ${settingsDraft.reputation_tier1_threshold}` : "等待有效阈值"}
+                      </div>
+                    </div>
+                    <div className="reputation-tier">
+                      <span className="reputation-tier-label">第一档 · 收紧期限</span>
+                      {reputationInput("reputation_tier1_threshold", "信誉分严格大于")}
+                      {reputationInput("reputation_tier1_max_days", "最长申请期限")}
+                      <div className="reputation-tier-range">
+                        {reputationThresholdsValid ? `${settingsDraft.reputation_tier1_threshold} < 信誉分 ≤ ${settingsDraft.reputation_tier2_threshold}` : "等待有效阈值"}
+                      </div>
+                    </div>
+                    <div className="reputation-tier reputation-tier-strict">
+                      <span className="reputation-tier-label">第二档 · 更严格限制</span>
+                      {reputationInput("reputation_tier2_threshold", "信誉分严格大于")}
+                      {reputationInput("reputation_tier2_max_days", "最长申请期限")}
+                      <div className="reputation-tier-range">
+                        {reputationThresholdsValid ? `${settingsDraft.reputation_tier2_threshold} < 信誉分 ≤ ${settingsDraft.reputation_tier3_threshold}` : "等待有效阈值"}
+                      </div>
+                    </div>
+                    <div className="reputation-tier reputation-tier-strict">
+                      <span className="reputation-tier-label">第三档 · 禁止续租与共用</span>
+                      {reputationInput("reputation_tier3_threshold", "信誉分严格大于")}
+                      {reputationInput("reputation_tier3_max_days", "最长申请期限")}
+                      <p>禁止 GPU 续租、共用申请</p>
+                      <div className="reputation-tier-range">
+                        {reputationThresholdsValid ? `信誉分 > ${settingsDraft.reputation_tier3_threshold}` : "等待有效阈值"}
+                      </div>
                     </div>
                   </div>
-                ))}
+                  <p className="reputation-helper">等于阈值不会触发该档限制；同时满足多档时，优先采用最高档。纯 CPU 不受限制。</p>
+                  {(!reputationThresholdsValid || !reputationDaysValid) && (
+                    <p className="reputation-validation" role="alert">
+                      {!reputationThresholdsValid
+                        ? "各档阈值必须严格递增，且阈值须为非负整数。"
+                        : "期限须为 1–7 天的整数，且各档期限不得递增。"}
+                    </p>
+                  )}
+                  <div className="reputation-scoring">
+                    <div className="reputation-section-heading">
+                      <div>
+                        <h3>信誉分如何变化</h3>
+                        <p>闲置行为加分，正常到期减分；减分后最低为 0。</p>
+                      </div>
+                    </div>
+                    <div className="reputation-scoring-grid">
+                      <div className="reputation-initial">
+                        <span className="reputation-tier-label">新用户起点</span>
+                        {reputationInput("reputation_initial_score", "初始信誉分")}
+                        <p className="reputation-helper">仅用于新用户，不改变已有用户分数。</p>
+                      </div>
+                      <div className="reputation-events">
+                        {reputationFields.slice(1, 5).map(({ key, label }) => (
+                          <div className="reputation-event" key={key}>
+                            <span className={`reputation-direction ${key === "reputation_expiry_reward_points" ? "reward" : "penalty"}`}>
+                              {key === "reputation_expiry_reward_points" ? "减分" : "加分"}
+                            </span>
+                            {reputationInput(key, label.replace("加分", "").replace("奖励减分", ""))}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <div className="setting-group-title admin-policy-title">
+                  <SlidersHorizontal size={18} aria-hidden="true" />
+                  <div>
+                    排队式批量任务策略
+                    <span>控制排队任务的超时上限、并发配额、单卡内存与镜像白名单</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="batch-default-timeout">
+                    <strong>默认最长运行时长</strong>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="batch-default-timeout"
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={settingsDraft.batch_default_timeout_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_default_timeout_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>小时</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="batch-max-timeout">
+                    <strong>允许最大运行时长</strong>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="batch-max-timeout"
+                      type="number"
+                      min={1}
+                      max={720}
+                      value={settingsDraft.batch_max_timeout_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_max_timeout_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>小时</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="batch-max-queued">
+                    <strong>每用户最大排队数</strong>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="batch-max-queued"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      value={settingsDraft.batch_max_queued_jobs_per_user}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_max_queued_jobs_per_user: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>个</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="batch-max-running">
+                    <strong>每用户同时运行上限</strong>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="batch-max-running"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={settingsDraft.batch_max_running_jobs_per_user}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_max_running_jobs_per_user: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>个</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="batch-mem-per-gpu">
+                    <strong>排队任务单卡内存配额</strong>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="batch-mem-per-gpu"
+                      type="number"
+                      min={1}
+                      max={1024}
+                      value={settingsDraft.batch_mem_gb_per_gpu}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_mem_gb_per_gpu: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>GB</span>
+                  </div>
+                </div>
+                <div className="setting-item setting-item-wide">
+                  <label htmlFor="batch-allowed-images">
+                    <strong>允许使用的容器镜像白名单（每行一个，支持 * 通配；留空仅允许默认基础镜像）</strong>
+                  </label>
+                  <textarea
+                    id="batch-allowed-images"
+                    rows={3}
+                    placeholder={"pytorch/pytorch:2.*\nnvidia/cuda:12.*"}
+                    value={settingsDraft.batch_allowed_images}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        batch_allowed_images: e.target.value,
+                      }))
+                    }
+                    style={{
+                      width: "100%",
+                      background: "rgba(0,0,0,0.3)",
+                      border: "1px solid rgba(255,255,255,0.14)",
+                      borderRadius: 8,
+                      color: "#f8fafc",
+                      padding: "0.55rem 0.7rem",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: "0.82rem",
+                    }}
+                  />
+                </div>
               </fieldset>
               <div className="setting-item setting-item-action">
                 <span className="admin-policy-save-note">
@@ -1829,6 +2171,7 @@ export default function Admin() {
                   pendingLoading ||
                   quotaSaving !== null ||
                   gpuQuotaSaving !== null ||
+                  memoryQuotaSaving !== null ||
                   reputationSaving !== null ||
                   quotaRefreshing !== null
                 }
@@ -1852,8 +2195,11 @@ export default function Admin() {
             setQuotaDrafts={setQuotaDrafts}
             gpuQuotaDrafts={gpuQuotaDrafts}
             setGpuQuotaDrafts={setGpuQuotaDrafts}
+            memoryQuotaDrafts={memoryQuotaDrafts}
+            setMemoryQuotaDrafts={setMemoryQuotaDrafts}
             quotaSaving={quotaSaving}
             gpuQuotaSaving={gpuQuotaSaving}
+            memoryQuotaSaving={memoryQuotaSaving}
             reputationDrafts={reputationDrafts}
             setReputationDrafts={setReputationDrafts}
             reputationSaving={reputationSaving}
@@ -1864,6 +2210,7 @@ export default function Admin() {
             onDeleteUser={handleDeleteUser}
             onSaveQuota={handleSaveQuota}
             onSaveGpuQuota={handleSaveGpuQuota}
+            onSaveMemoryQuota={handleSaveMemoryQuota}
             onRefreshQuota={handleRefreshQuota}
             usersLoading={usersLoading}
             usersError={usersError}
@@ -2016,6 +2363,9 @@ export default function Admin() {
                             {container.gpu_ids
                               ? `GPU ${container.gpu_ids}`
                               : "CPU"}
+                            {container.mem_limit_gb != null && (
+                              <small>{container.mem_limit_gb} GB 内存</small>
+                            )}
                           </div>
                         </td>
                         <td
@@ -2106,6 +2456,7 @@ export default function Admin() {
               </div>
             )}
           </section>
+          {nodeRole !== "worker" && <AdminBatchJobsPanel onToast={pushToast} onConfirm={askConfirm} />}
         </div>
       </div>
     </div>

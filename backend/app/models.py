@@ -139,7 +139,16 @@ class GPUSharingStatus(BaseModel):
     selectable: bool  # 是否仍可选择（未满员）
     external_occupied: bool = False
     unknown_occupant_count: int = 0
+    external_container_names: List[str] = Field(default_factory=list)
     worker_shareable: bool = False
+    mode: Literal["preemptive_ssh", "queued_batch"] = "preemptive_ssh"
+    draining: bool = False
+    drain_reason: Optional[str] = None
+    active_batch_job_id: Optional[int] = None
+    active_batch_job_uid: Optional[str] = None
+    active_batch_job_name: Optional[str] = None
+    active_batch_username: Optional[str] = None
+    queued_batch_count: int = 0
 
 
 class DashboardNode(BaseModel):
@@ -154,7 +163,18 @@ class DashboardNode(BaseModel):
     container_count: int = 0
     occupancies: List[ContainerOccupancy] = Field(default_factory=list)
     gpu_sharing: List[GPUSharingStatus] = Field(default_factory=list)
+    queued_batch_gpu_count: int = 0
+    batch_queue_length: int = 0
+    batch_running_count: int = 0
     error: Optional[str] = None
+
+
+class AvailableNode(BaseModel):
+    """可调度在线节点；gpus 仅包含未占用的 GPU，负载不代表 CPU 配额。"""
+    node_id: str
+    node_name: str
+    gpus: List[GPUInfo] = Field(default_factory=list)
+    system_load: Optional[SystemLoad] = None
 
 
 class DashboardResponse(BaseModel):
@@ -180,6 +200,7 @@ class ContainerApplyRequest(BaseModel):
     placement_mode: Literal["local", "specific", "auto"] = "local"
     node_id: Optional[str] = None
     target_container_id: Optional[int] = None
+    mem_limit_gb: Optional[int] = None
 
     @field_validator("gpu_ids")
     @classmethod
@@ -190,6 +211,15 @@ class ContainerApplyRequest(BaseModel):
             raise ValueError("GPU ID 必须是非负整数")
         if len(value) != len(set(value)):
             raise ValueError("GPU ID 不能重复")
+        return value
+
+    @field_validator("mem_limit_gb", mode="before")
+    @classmethod
+    def validate_mem_limit_gb(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("容器内存上限必须是大于等于 1 的整数（GB）")
         return value
 
 
@@ -205,6 +235,7 @@ class ContainerResponse(BaseModel):
     name: str
     container_id: Optional[str]
     gpu_ids: str  # 空表示纯 CPU
+    mem_limit_gb: Optional[int] = None
     ssh_port: int  # 待审批时尚未分配时为 0
     ssh_password: Optional[str] = None
     extra_ports: Optional[dict] = None  # {容器端口: 宿主机端口}，如 {"8888":30123,"6006":30124}
@@ -251,6 +282,7 @@ class NotificationItem(BaseModel):
     created_at: datetime
     container_id: Optional[int] = None
     container_name: Optional[str] = None
+    batch_job_id: Optional[int] = None
     gpu_ids: Optional[str] = None
     read_at: Optional[datetime] = None
 
@@ -258,3 +290,67 @@ class NotificationItem(BaseModel):
 class NotificationListResponse(BaseModel):
     unread_count: int
     items: List[NotificationItem]
+
+
+class GpuModeUpdateRequest(BaseModel):
+    mode: Literal["preemptive_ssh", "queued_batch"]
+
+
+class BatchJobCreateRequest(BaseModel):
+    name: str
+    placement_mode: Literal["auto", "local", "specific"] = "auto"
+    node_id: Optional[str] = None
+    gpu_count: int = Field(default=1, ge=1)
+    image: Optional[str] = None
+    conda_env: Optional[str] = None
+    setup_commands: Optional[str] = None
+    script_mode: Literal["inline", "workspace_path"] = "inline"
+    script_path: Optional[str] = None
+    inline_script: Optional[str] = None
+    working_dir: str = ""
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    output_dir: Optional[str] = None
+    extract_paths: List[str] = Field(default_factory=list)
+    timeout_hours: Optional[float] = None
+
+
+class BatchJobResponse(BaseModel):
+    id: int
+    job_uid: str
+    name: str
+    user_id: int
+    username: str
+    placement_mode: str
+    requested_node_id: Optional[str] = None
+    assigned_node_id: Optional[str] = None
+    assigned_node_name: Optional[str] = None
+    gpu_count: int
+    assigned_gpu_ids: str = ""
+    mem_limit_gb: int
+    image: str
+    conda_env: Optional[str] = None
+    setup_commands: Optional[str] = None
+    script_mode: str
+    script_path: Optional[str] = None
+    inline_script: Optional[str] = None
+    working_dir: str = ""
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    output_dir: str
+    extract_paths: List[str] = Field(default_factory=list)
+    timeout_seconds: int
+    status: str
+    container_id: Optional[str] = None
+    container_name: Optional[str] = None
+    container_cleaned: bool = False
+    exit_code: Optional[int] = None
+    oom_killed: bool = False
+    error_message: Optional[str] = None
+    result_summary: Optional[dict] = None
+    queue_position: Optional[int] = None
+    can_open_in_workspace: bool = False
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    cancel_requested_at: Optional[datetime] = None
+    cancelled_by: Optional[str] = None
+

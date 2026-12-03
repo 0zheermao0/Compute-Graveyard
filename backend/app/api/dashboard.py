@@ -3,16 +3,26 @@ from collections import defaultdict
 from threading import Lock
 from time import monotonic
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import func
 
-from app.auth import get_current_user
+from app.auth import get_current_user, get_current_user_or_personal
 from app.database import get_db
-from app.database_models import ContainerModel, ShareRequestModel, UserModel, UserNotificationModel
+from app.database_models import BatchJobModel, ContainerModel, ShareRequestModel, UserModel, UserNotificationModel
 from app.api.containers import _parse_share_payload, _remote_share_status, lease_reminder_active, pending_share_approver_ids, remote_share_approver_ids
 from app.docker_service import get_gpu_info, get_system_load
 from app.database import get_setting
+from app.gpu_mode_service import (
+    GPU_MODE_PREEMPTIVE_SSH,
+    GPU_MODE_QUEUED_BATCH,
+    active_batch_jobs_by_gpu,
+    compute_drain_state,
+    get_node_gpu_modes,
+    parse_gpu_id_list,
+    runtime_batch_gpu_ids,
+)
 from app.models import (
+    AvailableNode,
     DashboardResponse,
     DashboardNode,
     GPUInfo,
@@ -77,21 +87,46 @@ def _distinct_users_per_gpu(db, node_id: str = NODE_ID) -> dict:
     return m
 
 
-def _node_gpu_sharing(inventory: dict, owners: list[dict], node_id: str, max_share: int, local_owned_ids: set[str] | None = None) -> list[GPUSharingStatus]:
-    runtime = {row.get("container_id"): row for row in inventory.get("containers", []) if row.get("container_id") and row.get("status") == "running" and not str(row.get("name") or "").endswith("-merge-old")}
+def _node_gpu_sharing(
+    inventory: dict,
+    owners: list[dict],
+    node_id: str,
+    max_share: int,
+    local_owned_ids: set[str] | None = None,
+    expose_external_names: bool = False,
+    gpu_modes: dict[int, str] | None = None,
+    active_batch_by_gpu: dict[int, BatchJobModel] | None = None,
+    queued_batch_count: int = 0,
+) -> list[GPUSharingStatus]:
+    gpu_modes = gpu_modes or {}
+    active_batch_by_gpu = active_batch_by_gpu or {}
+    runtime_batch_gpus = runtime_batch_gpu_ids(inventory)
+    runtime_batch_meta: dict[int, dict] = {}
+    for row in inventory.get("containers", []):
+        if row.get("kind") == "batch_job" and row.get("status") in {"running", "created", "restarting"}:
+            for gid in parse_gpu_id_list(row.get("gpu_ids")):
+                runtime_batch_meta[gid] = row
+
+    runtime = {row.get("container_id"): row for row in inventory.get("containers", []) if row.get("container_id") and row.get("status") == "running" and not str(row.get("name") or "").endswith("-merge-old") and row.get("kind") != "batch_job"}
     known_ids = {owner["container_id"] for owner in owners}
     if local_owned_ids is None:
         local_owned_ids = set()
     users_per_gpu = defaultdict(set)
     for owner in owners:
-        for value in str(runtime[owner["container_id"]].get("gpu_ids") or "").split(","):
+        row = runtime.get(owner["container_id"])
+        if not row:
+            continue
+        for value in str(row.get("gpu_ids") or "").split(","):
             if value.strip():
                 users_per_gpu[int(value)].add((owner.get("_origin", node_id), owner["username"]))
 
     occupied_ids = _inventory_occupied_gpu_ids(inventory)
     external_per_gpu = defaultdict(set)
     unknown_per_gpu = defaultdict(set)
+    external_names_per_gpu = defaultdict(set)
     for index, row in enumerate(inventory.get("containers", [])):
+        if row.get("kind") == "batch_job":
+            continue
         if row.get("status") not in {"running", "merging"} and not str(row.get("name") or "").endswith("-merge-old"):
             continue
         cid = row.get("container_id")
@@ -103,19 +138,43 @@ def _node_gpu_sharing(inventory: dict, owners: list[dict], node_id: str, max_sha
                 external_per_gpu[gpu_id].add(cid or index)
                 if cid not in known_ids:
                     unknown_per_gpu[gpu_id].add(cid or index)
+                    if row.get("name"):
+                        external_names_per_gpu[gpu_id].add(row["name"])
 
     result = []
     for row in inventory.get("gpus", []):
         gpu_id = int(row["index"])
+        mode = gpu_modes.get(gpu_id, GPU_MODE_PREEMPTIVE_SSH)
         external_count = len(external_per_gpu[gpu_id])
         occupant_count = len(users_per_gpu[gpu_id]) + len(unknown_per_gpu[gpu_id])
+        active_job = active_batch_by_gpu.get(gpu_id)
+        batch_runtime = runtime_batch_meta.get(gpu_id)
+        has_batch = active_job is not None or gpu_id in runtime_batch_gpus
+        has_ssh = occupant_count > 0 or external_count > 0
+        draining, drain_reason = compute_drain_state(mode, has_ssh, has_batch)
+        selectable = (
+            mode == GPU_MODE_PREEMPTIVE_SSH
+            and not has_batch
+            and external_count == 0
+            and occupant_count < max_share
+        )
         result.append(GPUSharingStatus(
             gpu_index=gpu_id,
             occupant_count=occupant_count,
             max_sharing=max_share,
-            selectable=external_count == 0 and occupant_count < max_share,
+            selectable=selectable,
             external_occupied=external_count > 0,
             unknown_occupant_count=len(unknown_per_gpu[gpu_id]),
+            # 远端未验证身份不得泄露 Worker 的私有容器名称。
+            external_container_names=sorted(external_names_per_gpu[gpu_id]) if expose_external_names else [],
+            mode=mode,
+            draining=draining,
+            drain_reason=drain_reason,
+            active_batch_job_id=active_job.id if active_job else (batch_runtime.get("batch_job_id") if batch_runtime else None),
+            active_batch_job_uid=active_job.job_uid if active_job else (batch_runtime.get("job_uid") if batch_runtime else None),
+            active_batch_job_name=active_job.name if active_job else (batch_runtime.get("name") if batch_runtime else None),
+            active_batch_username=active_job.username if active_job else (batch_runtime.get("username") if batch_runtime else None),
+            queued_batch_count=queued_batch_count if mode == GPU_MODE_QUEUED_BATCH else 0,
         ))
     return result
 
@@ -233,8 +292,35 @@ def get_gpu_history(db=Depends(get_db), _=Depends(get_current_user)):
     return history_response(db)
 
 
+@router.get("/available", response_model=list[AvailableNode])
+def get_available_resources(response: Response, db=Depends(get_db), _=Depends(get_current_user_or_personal), local_only: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    dashboard = build_dashboard(db, local_only=local_only)
+    result = []
+    for node in dashboard.nodes:
+        if not node.online or not node.schedulable:
+            continue
+        idle_ids = {
+            status.gpu_index for status in node.gpu_sharing
+            if status.selectable and status.mode == GPU_MODE_PREEMPTIVE_SSH
+            and status.active_batch_job_id is None
+            and status.occupant_count == 0
+            and not status.external_occupied and status.unknown_occupant_count == 0
+        }
+        result.append(AvailableNode(
+            node_id=node.node_id, node_name=node.node_name,
+            gpus=[gpu for gpu in node.gpus if gpu.index in idle_ids],
+            system_load=node.system_load,
+        ))
+    return result
+
+
 @router.get("", response_model=DashboardResponse)
 def get_dashboard(db=Depends(get_db), _=Depends(get_current_user), local_only: bool = False):
+    return build_dashboard(db, local_only=local_only)
+
+
+def build_dashboard(db, local_only: bool = False):
     gpu_rows = get_gpu_info()
     gpus = [GPUInfo(**g) for g in gpu_rows] if gpu_rows else []
     load = get_system_load()
@@ -327,14 +413,38 @@ def get_dashboard(db=Depends(get_db), _=Depends(get_current_user), local_only: b
             )
         )
 
+    queued_jobs_all = db.query(BatchJobModel).filter(BatchJobModel.status == "queued").all()
+    running_jobs_all = db.query(BatchJobModel).filter(BatchJobModel.status.in_(["starting", "running", "finalizing"])).all()
+
+    def _node_queue_count(node_id: str) -> int:
+        return sum(1 for j in queued_jobs_all if j.placement_mode == "auto" or j.requested_node_id == node_id)
+
+    def _node_running_count(node_id: str) -> int:
+        return sum(1 for j in running_jobs_all if j.assigned_node_id == node_id)
+
     if NODE_ROLE == "master":
         node_rows = []
         for item in inventory_items:
             inventory = item.get("inventory") or {}
             node = item["node"]
-            node_gpu_sharing = _node_gpu_sharing(inventory, accepted_owners[node["id"]], node["id"], max_share, local_owned_ids[node["id"]])
+            node_modes = get_node_gpu_modes(db, node["id"])
+            node_active_batch = active_batch_jobs_by_gpu(db, node["id"])
+            node_q_count = _node_queue_count(node["id"])
+            node_gpu_sharing = _node_gpu_sharing(
+                inventory,
+                accepted_owners[node["id"]],
+                node["id"],
+                max_share,
+                local_owned_ids[node["id"]],
+                expose_external_names=node["is_local"],
+                gpu_modes=node_modes,
+                active_batch_by_gpu=node_active_batch,
+                queued_batch_count=node_q_count,
+            )
             if not node["is_local"] and item["online"] and node["schedulable"]:
                 for sharing in node_gpu_sharing:
+                    if sharing.mode != GPU_MODE_PREEMPTIVE_SSH or sharing.active_batch_job_id is not None:
+                        continue
                     if not sharing.external_occupied or sharing.unknown_occupant_count or sharing.occupant_count >= max_share:
                         continue
                     try:
@@ -344,6 +454,7 @@ def get_dashboard(db=Depends(get_db), _=Depends(get_current_user), local_only: b
                         pass
             if node["is_local"] and item["online"]:
                 gpu_sharing_list = node_gpu_sharing
+            queued_batch_gpu_count = sum(1 for s in node_gpu_sharing if s.mode == GPU_MODE_QUEUED_BATCH)
             node_rows.append(
                 DashboardNode(
                     node_id=node["id"],
@@ -357,13 +468,30 @@ def get_dashboard(db=Depends(get_db), _=Depends(get_current_user), local_only: b
                     container_count=len(inventory.get("containers", [])),
                     occupancies=occupancies_by_node[node["id"]],
                     gpu_sharing=node_gpu_sharing,
+                    queued_batch_gpu_count=queued_batch_gpu_count,
+                    batch_queue_length=node_q_count if queued_batch_gpu_count > 0 else 0,
+                    batch_running_count=_node_running_count(node["id"]),
                     error=item.get("error"),
                 )
             )
     else:
         local_item = inventory_items[0]
         local_inv = local_item.get("inventory") or {}
-        gpu_sharing_list = _node_gpu_sharing(local_inv, accepted_owners[NODE_ID], NODE_ID, max_share, local_owned_ids[NODE_ID]) if local_item["online"] else []
+        local_modes = get_node_gpu_modes(db, NODE_ID)
+        local_active_batch = active_batch_jobs_by_gpu(db, NODE_ID)
+        local_q_count = _node_queue_count(NODE_ID)
+        gpu_sharing_list = _node_gpu_sharing(
+            local_inv,
+            accepted_owners[NODE_ID],
+            NODE_ID,
+            max_share,
+            local_owned_ids[NODE_ID],
+            expose_external_names=True,
+            gpu_modes=local_modes,
+            active_batch_by_gpu=local_active_batch,
+            queued_batch_count=local_q_count,
+        ) if local_item["online"] else []
+        queued_batch_gpu_count = sum(1 for s in gpu_sharing_list if s.mode == GPU_MODE_QUEUED_BATCH)
         node_rows = [
             DashboardNode(
                 node_id=NODE_ID,
@@ -377,6 +505,9 @@ def get_dashboard(db=Depends(get_db), _=Depends(get_current_user), local_only: b
                 container_count=len(local_inv.get("containers", [])),
                 occupancies=occupancies_by_node[NODE_ID],
                 gpu_sharing=gpu_sharing_list,
+                queued_batch_gpu_count=queued_batch_gpu_count,
+                batch_queue_length=local_q_count if queued_batch_gpu_count > 0 else 0,
+                batch_running_count=_node_running_count(NODE_ID),
             )
         ]
 

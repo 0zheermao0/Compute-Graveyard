@@ -10,6 +10,7 @@ from app.database import get_db
 from app.config import USER_DATA_BASE
 from app.docker_service import ensure_user_dir
 from app.quota_service import quota_status, quota_status_payload, refresh_user_quota
+from app.workspace_paths import build_file_or_dir_download_response
 
 router = APIRouter()
 
@@ -170,6 +171,17 @@ def create_dir(
         raise HTTPException(status_code=400, detail="已存在")
     target.mkdir(parents=True, exist_ok=True)
     return {"path": body.path, "ok": True}
+
+
+@router.get("/download")
+def download_path(
+    path: str = Query(..., description="相对路径（文件直接下载，目录打包为 .tar.gz）"),
+    user=Depends(get_current_user),
+):
+    """下载工作区中的任意文件（支持二进制权重/图片/日志）或打包下载目录"""
+    ensure_user_dir(user.username)
+    root = _user_root(user)
+    return build_file_or_dir_download_response(root, path, allow_root=False)
 
 
 @router.delete("")

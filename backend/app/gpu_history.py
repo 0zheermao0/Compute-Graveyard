@@ -5,7 +5,7 @@ import math
 from datetime import datetime, timedelta
 
 from app.config import AGENT_API_TOKEN, MASTER_API_URL, NODE_ID, NODE_ROLE
-from app.database_models import ComputeNodeModel, ContainerModel, GPUHistorySampleModel, UserModel
+from app.database_models import BatchJobModel, ComputeNodeModel, ContainerModel, GPUHistorySampleModel, UserModel
 from app.node_service import verified_owners
 from app.remote_agent import RemoteAgentClient, RemoteAgentError
 
@@ -55,6 +55,31 @@ def _owners(db, node_id, inventory):
             entry = result.setdefault(index, {}).setdefault(
                 (origin, owner["username"]), {**identity, "container_ids": []})
             entry["container_ids"].append(cid)
+    # 同时归因正在运行的排队式批量任务
+    batch_rows = db.query(BatchJobModel, UserModel).join(UserModel, BatchJobModel.user_id == UserModel.id).filter(
+        BatchJobModel.assigned_node_id == node_id,
+        BatchJobModel.status.in_(["starting", "running", "finalizing"]),
+        BatchJobModel.container_id.isnot(None),
+    ).all()
+    for job, user in batch_rows:
+        row = runtime.get(job.container_id)
+        if not row or row.get("kind") != "batch_job" or job.container_id in seen:
+            continue
+        try:
+            indices = [int(part) for part in str(row.get("gpu_ids") or "").split(",") if part.strip()]
+        except ValueError:
+            continue
+        seen.add(job.container_id)
+        identity = {
+            "origin": NODE_ID,
+            "username": user.username,
+            "display_name": user.display_name or user.username,
+            "real_name": user.real_name,
+        }
+        for index in indices:
+            entry = result.setdefault(index, {}).setdefault(
+                (NODE_ID, user.username), {**identity, "container_ids": []})
+            entry["container_ids"].append(job.container_id)
     return result
 
 

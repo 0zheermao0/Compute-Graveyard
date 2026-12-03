@@ -199,7 +199,7 @@ export default function Profile() {
     if (revokingId !== null) return;
     if (
       !window.confirm(
-        `确定撤销令牌「${token.name}」？撤销后使用该令牌的实验监控将立即失效。`,
+        `确定撤销令牌「${token.name}」？撤销后该令牌的监控、查询与申请权限将立即失效。`,
       )
     )
       return;
@@ -237,12 +237,16 @@ export default function Profile() {
   const agentInstructions = createdToken
     ? `先检查当前实验目录的 AGENTS.md 是否被 Git 跟踪或忽略：只有确认文件未被跟踪且已被 Git 忽略时，才能追加以下内容（不要覆盖原有内容）；否则先提醒我，改用不入库的私有文件或环境变量保存 Token，不要写入 AGENTS.md：
 
-## 实验资源监控
+## 实验资源监控与算力申请
 - API 地址：${window.location.origin}/api/personal/containers
 - 个人 API Token：${createdToken.token}
 - 请求方式：GET，设置请求头 Authorization: Bearer <个人 API Token>。
 - 此 API 自动按 Token 对应的用户筛选当前运行中的容器，返回 GPU 型号及 ID（index）、GPU 利用率 utilization（%）、显存已用/总量 memory_used_mb/memory_total_mb、显存占用率 memory_percent（%），以及容器的访问 IP/域名 access_host、SSH 端口 ssh_port、SSH 密码 ssh_password 和服务端口 extra_ports。
 - 实验运行期间可定期调用该 API 监控资源使用情况和实验状态；GPU 指标是整张卡的实时快照，共用显卡时不代表该容器独占用量，节点离线时指标可能缺失。
+- 空闲算力：GET ${window.location.origin}/api/dashboard/available，使用相同的 Authorization 请求头。返回在线可调度节点的 node_id、node_name、空闲 gpus 与 system_load；gpus 仅包含未被占用且可申请的卡，不包含可共用但已占用的卡。没有空闲 GPU 的节点仍会列出，可用于纯 CPU 申请；system_load 不保证 CPU 可用容量。
+- 申请前查询申请策略：GET ${window.location.origin}/api/containers/application-policy，返回 gpu_max_lease_days / cpu_max_lease_days 以及内存配额（cpu_mem_gb / gpu_mem_gb_per_gpu / max_memory_gb）。
+- 申请指定算力：经我确认节点、GPU、内存与租期后，POST ${window.location.origin}/api/containers/apply，设置相同的 Authorization 请求头及 Content-Type: application/json。请求示例：{"placement_mode":"specific","node_id":"<查询返回的 node_id>","gpu_ids":[0],"lease_days":1,"cpu_only":false,"mem_limit_gb":32}；gpu_ids 使用该节点返回的 GPU index，mem_limit_gb 可选（不填则使用默认配额并受个人上限约束）。纯 CPU 申请改为 cpu_only:true、gpu_ids:[]。
+- 申请复用网站的配额、租期和共用审批规则；返回 pending_share_approval:true 表示等待审批，不代表容器已创建。空闲查询只是快照，申请时会重新检查；不要自动重试 POST，以免重复申请。
 - 不要将 Token 写入命令行参数、URL、日志或提交到 Git；AGENTS.md 包含敏感凭据，请确保该文件不会被提交或分享。令牌过期时间：${new Date(createdToken.expires_at).toLocaleString()}。`
     : "";
 
@@ -264,7 +268,7 @@ export default function Profile() {
     {
       id: "api",
       title: "API 访问",
-      description: "令牌与实验监控",
+      description: "令牌、监控与算力申请",
       icon: Terminal,
     },
   ] as const;
@@ -506,7 +510,7 @@ export default function Profile() {
               <Terminal size={24} aria-hidden="true" />
               <div>
                 <strong>个人 API Token</strong>
-                <p>仅允许查询本人容器与资源使用情况</p>
+                <p>查询本人容器、空闲算力，并申请指定节点的算力；现有令牌同样支持</p>
               </div>
               <span className="profile-token-count">
                 {tokensLoading
@@ -532,7 +536,7 @@ export default function Profile() {
                     <ChevronRight size={16} aria-hidden="true" />
                   </summary>
                   <p className="profile-hint">
-                    令牌只在创建时显示一次，请立即保存，勿提交到代码仓库。
+                    令牌可发起算力申请，请仅交给可信工具。仅创建时显示一次，请立即保存，勿提交到代码仓库。
                   </p>
                   <form onSubmit={handleTokenCreate}>
                     <div className="profile-field">

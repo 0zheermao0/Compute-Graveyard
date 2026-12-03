@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import { fetcher } from "../api/client";
 import ApplyModal from "../components/ApplyModal";
 import GPUTwin from "../components/GPUTwin";
@@ -71,10 +72,19 @@ export interface GpuSharingStatus {
   gpu_index: number;
   occupant_count: number;
   unknown_occupant_count?: number;
+  external_container_names?: string[];
   max_sharing: number;
   selectable: boolean;
   external_occupied?: boolean;
   worker_shareable?: boolean;
+  mode?: "preemptive_ssh" | "queued_batch";
+  draining?: boolean;
+  drain_reason?: string | null;
+  active_batch_job_id?: number | null;
+  active_batch_job_uid?: string | null;
+  active_batch_job_name?: string | null;
+  active_batch_username?: string | null;
+  queued_batch_count?: number;
 }
 
 interface QuotaStatus {
@@ -118,6 +128,9 @@ export interface DashboardNode {
   container_count: number;
   occupancies: Occupancy[];
   gpu_sharing: GpuSharingStatus[];
+  queued_batch_gpu_count?: number;
+  batch_queue_length?: number;
+  batch_running_count?: number;
   error?: string | null;
 }
 
@@ -136,10 +149,12 @@ interface DashboardData {
 }
 
 export default function Dashboard() {
+  const navigate = useNavigate();
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState("");
   const [showApply, setShowApply] = useState(false);
   const [isMaster, setIsMaster] = useState(false);
+  const [nodeRole, setNodeRole] = useState<string>("standalone");
   const [rankCategory, setRankCategory] = useState<RankingCategory>("gpu");
   const [rankPeriod, setRankPeriod] = useState<"weekly" | "monthly">("weekly");
   const [rankHovered, setRankHovered] = useState(false);
@@ -251,7 +266,10 @@ export default function Dashboard() {
     let active = true;
     mounted.current = true;
     fetcher<{ role: string }>("/health").then((health) => {
-      if (active) setIsMaster(health.role === "master");
+      if (active) {
+        setIsMaster(health.role === "master");
+        setNodeRole(health.role || "standalone");
+      }
     }).catch(() => {
       if (active) setIsMaster(false);
     });
@@ -318,14 +336,26 @@ export default function Dashboard() {
       <div className="dashboard-twin-glow" aria-hidden />
       <div className="dashboard-header">
         <h1>资源看板</h1>
-        <button
-          className="btn btn-primary"
-          onClick={() => setShowApply(true)}
-          disabled={applyDisabled}
-          title={quotaError ? "暂时无法确认工作区容量" : quotaBlocked ? "工作区超过磁盘配额，请先清理文件" : undefined}
-        >
-          {quotaError ? "容量不可用，无法申请" : quotaBlocked ? "空间超限，无法申请" : "申请 GPU 容器"}
-        </button>
+        <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap" }}>
+          {nodeRole !== "worker" && dashboardNodes.some((n) => (n.queued_batch_gpu_count ?? 0) > 0) && (
+            <button
+              className="btn btn-frosted"
+              onClick={() => navigate("/jobs?new=1")}
+              disabled={applyDisabled}
+              title={quotaError ? "暂时无法确认工作区容量" : quotaBlocked ? "工作区超过磁盘配额，请先清理文件" : "提交排队式批量实验任务"}
+            >
+              提交排队任务
+            </button>
+          )}
+          <button
+            className="btn btn-primary"
+            onClick={() => setShowApply(true)}
+            disabled={applyDisabled}
+            title={quotaError ? "暂时无法确认工作区容量" : quotaBlocked ? "工作区超过磁盘配额，请先清理文件" : undefined}
+          >
+            {quotaError ? "容量不可用，无法申请" : quotaBlocked ? "空间超限，无法申请" : "申请 GPU 容器"}
+          </button>
+        </div>
       </div>
       {(quotaError || quotaBlocked) && (
         <div className="dashboard-quota-alert">
@@ -362,6 +392,9 @@ export default function Dashboard() {
                      <span>{node.online ? "在线" : !node.is_local && !remoteLoaded && !remoteError ? "加载中" : "离线"}</span>
                     <span>{node.schedulable ? "可调度" : "不可调度"}</span>
                     <span>{node.container_count} 个容器</span>
+                    {(node.queued_batch_gpu_count ?? 0) > 0 && (
+                      <span>{node.queued_batch_gpu_count} 张队列卡 · 排队 {node.batch_queue_length ?? 0}</span>
+                    )}
                   </div>
                 </div>
                 {node.public_host && <div className="dashboard-node-host">{node.public_host}</div>}

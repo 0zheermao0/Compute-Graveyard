@@ -1,4 +1,5 @@
 """认证：JWT、密码哈希"""
+import hashlib
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -50,11 +51,33 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     if not payload or "sub" not in payload:
         raise HTTPException(status_code=401, detail="无效的认证信息")
     username = payload["sub"]
-    
+
     user = db.query(UserModel).filter(UserModel.username == username).first()
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在")
     return user
+
+
+def get_personal_user(credentials: HTTPAuthorizationCredentials = Depends(security), db=Depends(get_db)):
+    from app.database_models import PersonalTokenModel, UserModel
+
+    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials.startswith("cgpat_"):
+        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
+    digest = hashlib.sha256(credentials.credentials.encode()).hexdigest()
+    row = db.query(PersonalTokenModel).filter(PersonalTokenModel.token_hash == digest).first()
+    if not row or row.revoked_at or row.expires_at <= datetime.now():
+        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
+    user = db.get(UserModel, row.user_id)
+    if not user or (not user.approved and user.role != "admin"):
+        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
+    return user
+
+
+def get_current_user_or_personal(credentials: HTTPAuthorizationCredentials = Depends(security), db=Depends(get_db)):
+    """仅用于明确允许个人 Token 的资源查询及申请接口。"""
+    if credentials and credentials.credentials.startswith("cgpat_"):
+        return get_personal_user(credentials, db)
+    return get_current_user(credentials, db)
 
 
 def get_current_admin(user=Depends(get_current_user)):

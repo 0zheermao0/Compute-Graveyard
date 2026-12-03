@@ -4,6 +4,12 @@ import logging
 from dataclasses import asdict, dataclass
 
 from app.config import (
+    DEFAULT_BATCH_ALLOWED_IMAGES,
+    DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER,
+    DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER,
+    DEFAULT_BATCH_MAX_TIMEOUT_HOURS,
+    DEFAULT_BATCH_MEM_GB_PER_GPU,
+    DEFAULT_BATCH_TIMEOUT_HOURS,
     DEFAULT_CPU_MEM_GB,
     DEFAULT_GPU_MEM_GB_PER_GPU,
     DEFAULT_IDLE_GPU_DURATION_HOURS,
@@ -26,6 +32,7 @@ class SettingsValues:
     idle_gpu_util_threshold_percent: int
     idle_gpu_memory_threshold_percent: int
     idle_gpu_duration_hours: int
+    max_containers: int = 8
     idle_gpu_dual_low_enabled: bool = True
     idle_gpu_memory_unchanged_enabled: bool = True
     idle_gpu_shrink_enabled: bool = True
@@ -38,6 +45,14 @@ class SettingsValues:
     reputation_tier1_max_days: int = 5
     reputation_tier2_threshold: int = 10
     reputation_tier2_max_days: int = 3
+    reputation_tier3_threshold: int = 20
+    reputation_tier3_max_days: int = 1
+    batch_default_timeout_hours: int = DEFAULT_BATCH_TIMEOUT_HOURS
+    batch_max_timeout_hours: int = DEFAULT_BATCH_MAX_TIMEOUT_HOURS
+    batch_max_queued_jobs_per_user: int = DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER
+    batch_max_running_jobs_per_user: int = DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER
+    batch_mem_gb_per_gpu: int = DEFAULT_BATCH_MEM_GB_PER_GPU
+    batch_allowed_images: str = DEFAULT_BATCH_ALLOWED_IMAGES
 
 
 def parse_bool(value, default: bool) -> bool:
@@ -58,10 +73,12 @@ def validate_settings(values: SettingsValues) -> None:
     for key, value in asdict(values).items():
         if key.startswith("reputation_") and (type(value) is not int or not 0 <= value <= MAX_REPUTATION_SCORE):
             raise ValueError(f"{key} 必须为 0~{MAX_REPUTATION_SCORE} 的整数")
-    if values.reputation_tier2_threshold <= values.reputation_tier1_threshold:
+    if not values.reputation_tier1_threshold < values.reputation_tier2_threshold < values.reputation_tier3_threshold:
         raise ValueError("信誉阈值必须递增")
-    if not 1 <= values.reputation_tier2_max_days <= values.reputation_tier1_max_days <= MAX_LEASE_DAYS:
-        raise ValueError(f"租期必须在 1~{MAX_LEASE_DAYS} 天且第二档不超过第一档")
+    if not 1 <= values.reputation_tier3_max_days <= values.reputation_tier2_max_days <= values.reputation_tier1_max_days <= MAX_LEASE_DAYS:
+        raise ValueError(f"租期必须在 1~{MAX_LEASE_DAYS} 天且各档期限不得递增")
+    if type(values.max_containers) is not int or not 1 <= values.max_containers <= 2**31 - 1:
+        raise ValueError("系统容器上限必须为正整数且不能超过数据库支持范围")
     if values.cpu_mem_gb < 1:
         raise ValueError("CPU 内存配额最小 1 GB")
     if values.gpu_mem_gb_per_gpu < 1:
@@ -74,11 +91,33 @@ def validate_settings(values: SettingsValues) -> None:
         raise ValueError("GPU 显存占用阈值必须在 0 到 100 之间")
     if not 1 <= values.idle_gpu_duration_hours <= 8760:
         raise ValueError("GPU 低利用连续时长必须在 1 到 8760 小时之间")
+    if type(values.batch_default_timeout_hours) is not int or not 1 <= values.batch_default_timeout_hours <= 720:
+        raise ValueError("排队任务默认超时必须在 1 到 720 小时之间")
+    if type(values.batch_max_timeout_hours) is not int or not values.batch_default_timeout_hours <= values.batch_max_timeout_hours <= 720:
+        raise ValueError("排队任务最大超时必须不小于默认超时且不超过 720 小时")
+    if type(values.batch_max_queued_jobs_per_user) is not int or not 1 <= values.batch_max_queued_jobs_per_user <= 1000:
+        raise ValueError("每用户排队任务上限必须在 1 到 1000 之间")
+    if type(values.batch_max_running_jobs_per_user) is not int or not 1 <= values.batch_max_running_jobs_per_user <= 100:
+        raise ValueError("每用户同时运行任务上限必须在 1 到 100 之间")
+    if type(values.batch_mem_gb_per_gpu) is not int or not 1 <= values.batch_mem_gb_per_gpu <= 1024:
+        raise ValueError("排队任务单卡内存配额必须在 1 到 1024 GB 之间")
+    if not isinstance(values.batch_allowed_images, str) or len(values.batch_allowed_images) > 8192 or "\x00" in values.batch_allowed_images:
+        raise ValueError("排队任务允许镜像列表格式无效")
+
+
+def parse_allowed_images(raw: str) -> list[str]:
+    entries = []
+    for chunk in str(raw or "").replace(",", "\n").splitlines():
+        item = chunk.strip()
+        if item:
+            entries.append(item)
+    return entries
 
 
 def load_settings(db) -> SettingsValues:
     rows = {row.key: row.value for row in db.query(SystemSettings).all()}
     values = SettingsValues(
+        max_containers=int(rows.get("max_containers", 8)),
         cpu_mem_gb=int(rows.get("cpu_mem_gb", DEFAULT_CPU_MEM_GB)),
         gpu_mem_gb_per_gpu=int(rows.get("gpu_mem_gb_per_gpu", DEFAULT_GPU_MEM_GB_PER_GPU)),
         max_gpu_sharing_users=int(rows.get("max_gpu_sharing_users", DEFAULT_MAX_GPU_SHARING_USERS)),
@@ -92,6 +131,12 @@ def load_settings(db) -> SettingsValues:
         idle_gpu_dual_low_enabled=parse_bool(rows.get("idle_gpu_dual_low_enabled"), True),
         idle_gpu_memory_unchanged_enabled=parse_bool(rows.get("idle_gpu_memory_unchanged_enabled"), True),
         idle_gpu_shrink_enabled=parse_bool(rows.get("idle_gpu_shrink_enabled"), True),
+        batch_default_timeout_hours=int(rows.get("batch_default_timeout_hours", DEFAULT_BATCH_TIMEOUT_HOURS)),
+        batch_max_timeout_hours=int(rows.get("batch_max_timeout_hours", DEFAULT_BATCH_MAX_TIMEOUT_HOURS)),
+        batch_max_queued_jobs_per_user=int(rows.get("batch_max_queued_jobs_per_user", DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER)),
+        batch_max_running_jobs_per_user=int(rows.get("batch_max_running_jobs_per_user", DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER)),
+        batch_mem_gb_per_gpu=int(rows.get("batch_mem_gb_per_gpu", DEFAULT_BATCH_MEM_GB_PER_GPU)),
+        batch_allowed_images=str(rows.get("batch_allowed_images", DEFAULT_BATCH_ALLOWED_IMAGES)),
         **{key: int(rows.get(key, field.default)) for key, field in SettingsValues.__dataclass_fields__.items()
            if key.startswith("reputation_")},
     )

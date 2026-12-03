@@ -55,6 +55,11 @@ export default function InstructionModal({ onClose }: InstructionModalProps) {
                         <p>启用自动回收后，GPU 长时间处于低占用状态的容器将被自动回收（默认 <strong>24 小时</strong>，具体以管理员设置为准）。回收前会发送预警，<code>/workspace</code> 中的数据会保留，CPU 容器不受影响。</p>
                     </section>
 
+                    <section className="ins-section">
+                        <h3><Cpu size={18} /> 8. 排队式实验任务（队列模式显卡）</h3>
+                        <p>管理员可将指定显卡分配为 <strong>排队式任务</strong> 模式（不参与交互式 SSH 抢占）。前往左侧 <strong>任务队列</strong> 页面提交符合规范的镜像/Conda 环境、运行脚本与结果路径，任务将按 FIFO 顺序独占分配的显卡运行至结束，产出文件自动写入 <code>/output</code>（映射至个人工作区输出目录）并附带日志与 <code>job_manifest.json</code>，支持在任务页和工作区直接下载，运行结束后自动清理容器环境。</p>
+                    </section>
+
                     <div className="modal-hint" style={{ marginTop: '1.5rem', background: 'rgba(52, 211, 153, 0.1)', borderColor: 'rgba(52, 211, 153, 0.2)', color: '#34d399' }}>
                         提示：所有在 <code>/workspace</code> 目录下的修改都会持久化保存。即使容器到期销毁，下次租用时你的代码和数据依然存在。
                     </div>

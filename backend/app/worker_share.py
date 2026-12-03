@@ -94,6 +94,11 @@ def reject_unapproved_occupancy(db, gpu_ids, target_id=None, old_gpu_ids=()):
     want = set(gpu_ids) - set(old_gpu_ids) if target_id else set(gpu_ids)
     if not want and not target_id:
         return
+    from app.gpu_mode_service import find_batch_mode_gpus
+    if want:
+        batch_mode = find_batch_mode_gpus(db, NODE_ID, want)
+        if batch_mode:
+            raise HTTPException(status_code=409, detail=f"GPU {','.join(map(str, batch_mode))} 当前为排队任务模式，不支持 SSH 容器")
     runtime = list_managed_containers()
     targets = [item for item in runtime if item.get("container_id") == target_id]
     if target_id and (len(targets) != 1 or targets[0].get("status") != "running" or
@@ -105,8 +110,10 @@ def reject_unapproved_occupancy(db, gpu_ids, target_id=None, old_gpu_ids=()):
     if any(_gpu_set(row.gpu_ids) & want for row in rows):
         raise HTTPException(status_code=409, detail="所选 GPU 有 Worker 本地容器占用，须通过共用审批")
     for item in runtime:
-        if _gpu_set(item.get("gpu_ids")) & want and item.get("status") in ("running", "merging"):
-            if item.get("container_id") != target_id or _gpu_set(item.get("gpu_ids")) != set(old_gpu_ids):
+        if _gpu_set(item.get("gpu_ids")) & want and item.get("status") in ("running", "merging", "created", "restarting"):
+            if item.get("kind") == "batch_job":
+                raise HTTPException(status_code=409, detail="所选 GPU 正在运行排队任务，暂不可申请 SSH 容器")
+            if item.get("status") in ("running", "merging") and (item.get("container_id") != target_id or _gpu_set(item.get("gpu_ids")) != set(old_gpu_ids)):
                 raise HTTPException(status_code=409, detail="所选 GPU 已被其他容器占用")
 
 
@@ -114,6 +121,10 @@ def occupancy(db, gpu_ids, applicant):
     want = set(gpu_ids)
     if not want or not want.issubset({int(gpu["index"]) for gpu in get_gpu_info()}):
         raise HTTPException(status_code=409, detail="所选 GPU 不可用")
+    from app.gpu_mode_service import find_batch_mode_gpus
+    batch_mode = find_batch_mode_gpus(db, NODE_ID, want)
+    if batch_mode:
+        raise HTTPException(status_code=409, detail=f"GPU {','.join(map(str, batch_mode))} 当前为排队任务模式，不支持 SSH 共用")
     runtime = list_managed_containers()
     rows = db.query(ContainerModel, UserModel).join(UserModel, ContainerModel.user_id == UserModel.id).filter(
         ContainerModel.node_id == NODE_ID, ContainerModel.status.in_(["running", "merging"])).all()
@@ -123,6 +134,8 @@ def occupancy(db, gpu_ids, applicant):
     for item in runtime:
         if not _gpu_set(item.get("gpu_ids")) & want:
             continue
+        if item.get("kind") == "batch_job" and item.get("status") in ("running", "created", "restarting", "paused"):
+            raise HTTPException(status_code=409, detail="所选 GPU 正在运行排队式任务，暂不可用于 SSH 共用")
         if item.get("status") not in ("running", "merging"):
             continue
         pair = owners.get(item.get("container_id"))

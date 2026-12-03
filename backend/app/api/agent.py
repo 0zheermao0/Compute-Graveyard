@@ -445,3 +445,206 @@ def delete(container_id: str, db=Depends(get_db)):
         reject_shares_for_exit(db, owner, docker_id=container_id)
         db.commit()
         return {"status": "removed", "container_id": container_id}
+
+
+class AgentGpuModeUpdate(BaseModel):
+    mode: str
+
+
+class AgentGpuModesSync(BaseModel):
+    modes: dict[str, str]
+
+
+class AgentWorkspaceCheckRequest(BaseModel):
+    username: str
+    path: str
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value):
+        return AgentContainerCreate.validate_username(value)
+
+
+class AgentBatchJobStartRequest(BaseModel):
+    job_id: int
+    job_uid: str = Field(min_length=4, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    name: str
+    username: str
+    node_id: str = ""
+    gpu_ids: list[int]
+    mem_limit_gb: int = Field(default=32, ge=1, le=1024)
+    image: str
+    conda_env: str | None = None
+    setup_commands: str | None = None
+    script_mode: str = "inline"
+    script_path: str | None = None
+    inline_script: str | None = None
+    working_dir: str = ""
+    env_vars: dict[str, str] = Field(default_factory=dict)
+    output_dir: str
+    extract_paths: list[str] = Field(default_factory=list)
+    container_name: str | None = None
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value):
+        return AgentContainerCreate.validate_username(value)
+
+    @field_validator("gpu_ids")
+    @classmethod
+    def validate_gpu_ids(cls, value):
+        return AgentContainerCreate.validate_gpu_ids(value)
+
+
+class AgentBatchJobFinalizeRequest(BaseModel):
+    username: str
+    output_dir: str
+    container_id: str | None = None
+    force_stop: bool = False
+    job_meta: dict
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value):
+        return AgentContainerCreate.validate_username(value)
+
+
+@router.put("/gpu-modes/{gpu_index}", dependencies=[Depends(require_agent_token)])
+def agent_set_gpu_mode(gpu_index: int, req: AgentGpuModeUpdate, db=Depends(get_db)):
+    from app.gpu_mode_service import GPU_MODE_QUEUED_BATCH, VALID_GPU_MODES, reject_pending_shares_for_batch_gpu, upsert_gpu_mode_row
+    if gpu_index < 0 or req.mode not in VALID_GPU_MODES:
+        raise HTTPException(status_code=400, detail="GPU 索引或模式无效")
+    with _create_lock:
+        upsert_gpu_mode_row(db, NODE_ID, gpu_index, req.mode)
+        if req.mode == GPU_MODE_QUEUED_BATCH:
+            reject_pending_shares_for_batch_gpu(db, NODE_ID, gpu_index)
+        db.commit()
+    return {"node_id": NODE_ID, "gpu_index": gpu_index, "mode": req.mode}
+
+
+@router.put("/gpu-modes", dependencies=[Depends(require_agent_token)])
+def agent_sync_gpu_modes(req: AgentGpuModesSync, db=Depends(get_db)):
+    from app.gpu_mode_service import GPU_MODE_QUEUED_BATCH, VALID_GPU_MODES, reject_pending_shares_for_batch_gpu, upsert_gpu_mode_row
+    with _create_lock:
+        for raw_idx, mode in req.modes.items():
+            if not str(raw_idx).isdigit() or mode not in VALID_GPU_MODES:
+                raise HTTPException(status_code=400, detail="GPU 模式映射包含非法条目")
+            idx = int(raw_idx)
+            upsert_gpu_mode_row(db, NODE_ID, idx, mode)
+            if mode == GPU_MODE_QUEUED_BATCH:
+                reject_pending_shares_for_batch_gpu(db, NODE_ID, idx)
+        db.commit()
+    return {"node_id": NODE_ID, "synced": len(req.modes)}
+
+
+@router.post("/workspace-check-file", dependencies=[Depends(require_agent_token)])
+def agent_check_workspace_file(req: AgentWorkspaceCheckRequest):
+    from app.batch_docker import check_workspace_script_exists, resolve_execution_workspace_root
+    try:
+        ws_root = resolve_execution_workspace_root(req.username, use_master_namespace=True)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok, detail = check_workspace_script_exists(ws_root, req.path)
+    return {"exists": ok, "detail": "" if ok else detail}
+
+
+@router.post("/batch-jobs", dependencies=[Depends(require_agent_token)])
+def agent_start_batch_job(req: AgentBatchJobStartRequest, db=Depends(get_db)):
+    from app.batch_docker import ensure_batch_image, resolve_execution_workspace_root, start_batch_container
+    from app.gpu_mode_service import GPU_MODE_QUEUED_BATCH, get_node_gpu_modes, parse_gpu_id_list
+    if not req.gpu_ids:
+        raise HTTPException(status_code=400, detail="至少需要 1 块 GPU")
+    # 锁外预拉取镜像，防止长时间 pull 阻塞 /inventory 等心跳接口
+    try:
+        ensure_batch_image(req.image)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with _create_lock:
+        modes = get_node_gpu_modes(db, NODE_ID)
+        non_batch = [g for g in req.gpu_ids if modes.get(g) != GPU_MODE_QUEUED_BATCH]
+        if non_batch:
+            raise HTTPException(status_code=409, detail=f"Worker GPU {','.join(map(str, non_batch))} 未处于排队任务模式")
+        occupied: set[int] = set()
+        for row in list_managed_containers():
+            if row.get("job_uid") == req.job_uid:
+                continue
+            if row.get("status") in {"running", "merging", "created", "restarting", "paused"} or str(row.get("name") or "").endswith("-merge-old"):
+                occupied.update(parse_gpu_id_list(row.get("gpu_ids")))
+        if set(req.gpu_ids) & occupied:
+            raise HTTPException(status_code=409, detail="目标 GPU 当前被占用，暂不可启动排队任务")
+        try:
+            ws_root = resolve_execution_workspace_root(req.username, use_master_namespace=True)
+            payload = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+            return start_batch_container(ws_root, payload, pull_if_missing=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/batch-jobs/{job_uid}/status", dependencies=[Depends(require_agent_token)])
+def agent_batch_job_status(job_uid: str, container_id: str | None = None):
+    from app.batch_docker import inspect_batch_container
+    try:
+        return inspect_batch_container(job_uid, container_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.post("/batch-jobs/{job_uid}/stop", dependencies=[Depends(require_agent_token)])
+def agent_stop_batch_job(job_uid: str, body: dict | None = None):
+    from app.batch_docker import stop_batch_container
+    cid = body.get("container_id") if isinstance(body, dict) else None
+    if not stop_batch_container(job_uid, cid):
+        raise HTTPException(status_code=500, detail="停止排队任务容器失败")
+    return {"status": "stopped", "job_uid": job_uid}
+
+
+@router.post("/batch-jobs/{job_uid}/finalize", dependencies=[Depends(require_agent_token)])
+def agent_finalize_batch_job(job_uid: str, req: AgentBatchJobFinalizeRequest):
+    from app.batch_docker import finalize_batch_container, resolve_execution_workspace_root
+    with _create_lock:
+        try:
+            ws_root = resolve_execution_workspace_root(req.username, use_master_namespace=True)
+            meta = {**req.job_meta, "job_uid": job_uid, "output_dir": req.output_dir}
+            return finalize_batch_container(ws_root, meta, container_id=req.container_id, force_stop=req.force_stop)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/batch-jobs/{job_uid}/logs", dependencies=[Depends(require_agent_token)])
+def agent_batch_job_logs(job_uid: str, username: str, output_dir: str, tail: int = 300):
+    from app.batch_docker import read_batch_logs, resolve_execution_workspace_root
+    if not _USERNAME_RE.fullmatch(username):
+        raise HTTPException(status_code=422, detail="用户名格式无效")
+    try:
+        ws_root = resolve_execution_workspace_root(username, use_master_namespace=True)
+        return read_batch_logs(ws_root, output_dir, tail=tail)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/batch-jobs/{job_uid}/artifacts", dependencies=[Depends(require_agent_token)])
+def agent_batch_job_artifacts(job_uid: str, username: str, output_dir: str, path: str = ""):
+    from app.batch_docker import list_batch_artifacts, resolve_execution_workspace_root
+    if not _USERNAME_RE.fullmatch(username):
+        raise HTTPException(status_code=422, detail="用户名格式无效")
+    try:
+        ws_root = resolve_execution_workspace_root(username, use_master_namespace=True)
+        return list_batch_artifacts(ws_root, output_dir, subpath=path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/batch-jobs/{job_uid}/download", dependencies=[Depends(require_agent_token)])
+def agent_batch_job_download(job_uid: str, username: str, output_dir: str, path: str = ""):
+    from app.batch_docker import build_batch_download_response, resolve_execution_workspace_root
+    if not _USERNAME_RE.fullmatch(username):
+        raise HTTPException(status_code=422, detail="用户名格式无效")
+    try:
+        ws_root = resolve_execution_workspace_root(username, use_master_namespace=True)
+        return build_batch_download_response(ws_root, output_dir, subpath=path, job_uid=job_uid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

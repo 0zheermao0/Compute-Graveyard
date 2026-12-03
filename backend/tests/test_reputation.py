@@ -51,7 +51,7 @@ def test_configured_events_have_private_chinese_metadata(state, kind):
 
 @pytest.mark.parametrize("field", ["reputation_initial_score", "reputation_idle_warning_points",
     "reputation_idle_reclaim_points", "reputation_idle_shrink_points", "reputation_expiry_reward_points",
-    "reputation_tier1_threshold", "reputation_tier2_threshold"])
+    "reputation_tier1_threshold", "reputation_tier2_threshold", "reputation_tier3_threshold"])
 def test_settings_reject_integer_overflow(state, field):
     db, _, _, _ = state
     with pytest.raises(ValueError):
@@ -172,17 +172,27 @@ def test_migration_old_users_zero():
         assert conn.execute(text("SELECT reputation_score FROM users")).scalar() == 0
 
 
-@pytest.mark.parametrize("score,maximum", [(0, MAX_LEASE_DAYS), (5, MAX_LEASE_DAYS), (6, 5), (10, 5), (11, 3)])
+@pytest.mark.parametrize("score,maximum", [(0, MAX_LEASE_DAYS), (5, MAX_LEASE_DAYS), (6, 5), (10, 5), (11, 3), (20, 3), (21, 1)])
 def test_policy_strict_thresholds(state, score, maximum):
     db, user, _, _ = state
     record_event(db, user.id, "set", "custom", score=score)
     db.commit()
-    assert containers.application_policy(user=user, db=db) == {"gpu_max_lease_days": maximum, "cpu_max_lease_days": MAX_LEASE_DAYS}
+    assert containers.application_policy(user=user, db=db) == {
+        "gpu_max_lease_days": maximum,
+        "cpu_max_lease_days": MAX_LEASE_DAYS,
+        "gpu_renew_allowed": score <= 20,
+        "gpu_share_allowed": score <= 20,
+        "cpu_mem_gb": 32,
+        "gpu_mem_gb_per_gpu": 32,
+        "max_memory_gb": None,
+        "max_container_memory_gb": 1024,
+    }
 
 
 @pytest.mark.parametrize("field,value", [("reputation_initial_score", -1), ("reputation_initial_score", True),
     ("reputation_idle_warning_points", 1.5), ("reputation_tier2_threshold", 5),
-    ("reputation_tier1_max_days", MAX_LEASE_DAYS + 1), ("reputation_tier2_max_days", 6)])
+    ("reputation_tier1_max_days", MAX_LEASE_DAYS + 1), ("reputation_tier2_max_days", 6),
+    ("reputation_tier3_threshold", 10), ("reputation_tier3_max_days", 0), ("reputation_tier3_max_days", 4)])
 def test_settings_validation(state, field, value):
     db, _, _, _ = state
     with pytest.raises(ValueError):

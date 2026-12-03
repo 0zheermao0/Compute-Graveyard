@@ -366,11 +366,178 @@
   border-top: 1px solid var(--glass-border-light);
   border-radius: 0;
 }
-.admin-reputation-policy-note {
+.reputation-policy {
+  min-width: 0;
+  padding: 1.25rem;
+  border: 1px solid rgba(110, 231, 183, 0.16);
+  border-radius: var(--radius-lg);
+  background: rgba(16, 185, 129, 0.025);
+}
+.reputation-section-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+.reputation-section-heading h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.95rem;
+}
+.reputation-section-heading p,
+.reputation-helper {
+  margin: 0.4rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  line-height: 1.7;
+}
+.reputation-badge {
+  padding: 0.3rem 0.65rem;
+  border-radius: var(--radius-full);
+  background: rgba(110, 231, 183, 0.08);
+  color: #6ee7b7;
+  font-size: 0.7rem;
+}
+.reputation-tiers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.reputation-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--glass-border-light);
+  border-radius: var(--radius-md);
+  background: rgba(0, 0, 0, 0.12);
+}
+.reputation-tier-strict {
+  border-color: rgba(251, 191, 36, 0.24);
+  background: rgba(251, 191, 36, 0.025);
+}
+.reputation-tier-label {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.reputation-tier-strict > .reputation-tier-label {
+  color: #fcd34d;
+}
+.reputation-default-days {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+.reputation-default-days strong {
+  color: #6ee7b7;
+  font-family: var(--font-mono);
+  font-size: 2.5rem;
+  font-weight: 600;
+}
+.reputation-tier-default p {
   margin: 0;
   color: var(--text-muted);
-  font-size: 0.8rem;
+  font-size: 0.75rem;
   line-height: 1.7;
+}
+.reputation-field {
+  min-width: 0;
+}
+.reputation-field label {
+  display: block;
+  margin-bottom: 0.4rem;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+.reputation-tier-range {
+  margin-top: auto;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--glass-border-light);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.reputation-policy > .reputation-helper {
+  margin-top: 0.75rem;
+}
+.reputation-validation {
+  margin: 0.75rem 0 0;
+  color: #fcd34d;
+  font-size: 0.78rem;
+}
+.reputation-scoring {
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--glass-border-light);
+}
+.reputation-scoring-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 1.25rem;
+}
+.reputation-initial {
+  padding: 1rem;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+}
+.reputation-initial > .reputation-field {
+  margin-top: 1rem;
+}
+.reputation-initial > .reputation-helper {
+  margin-top: 0.75rem;
+}
+.reputation-events {
+  min-width: 0;
+}
+.reputation-event {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 0;
+}
+.reputation-event + .reputation-event {
+  border-top: 1px solid var(--glass-border-light);
+}
+.reputation-event .reputation-field {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  align-items: center;
+  gap: 0.75rem;
+}
+.reputation-event label {
+  margin: 0;
+}
+.reputation-direction {
+  flex-shrink: 0;
+  padding: 0.2rem 0.45rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.68rem;
+}
+.reputation-direction.penalty {
+  color: #fcd34d;
+  background: rgba(251, 191, 36, 0.08);
+}
+.reputation-direction.reward {
+  color: #6ee7b7;
+  background: rgba(110, 231, 183, 0.08);
+}
+@media (max-width: 760px) {
+  .reputation-policy {
+    padding: 1rem;
+  }
+  .reputation-tiers,
+  .reputation-scoring-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .reputation-event .reputation-field {
+    grid-template-columns: minmax(0, 1fr) 90px;
+    gap: 0.5rem;
+  }
 }
 .admin-policy-save-note {
   margin-right: auto;

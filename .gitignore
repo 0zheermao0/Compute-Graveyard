@@ -4,5 +4,6 @@ backend/__pycache__
 backend/**/__pycache__
 .git
 .env*
+backend/data
 labsys-lab-gpu-manager.tar
 lab-image.tar

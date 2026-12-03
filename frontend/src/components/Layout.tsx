@@ -37,6 +37,13 @@ export default function Layout() {
   const [showInstructions, setShowInstructions] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [nodeRole, setNodeRole] = useState<string>("standalone");
+
+  useEffect(() => {
+    fetcher<{ role?: string }>("/health").then((h) => {
+      if (h?.role) setNodeRole(h.role);
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     const t = setInterval(() => setSloganIndex((i) => (i + 1) % SLOGANS.length), 10000);
@@ -54,7 +61,11 @@ export default function Layout() {
     };
     loadCount();
     const id = setInterval(loadCount, 15000);
-    return () => clearInterval(id);
+    window.addEventListener("notifications-updated", loadCount);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener("notifications-updated", loadCount);
+    };
   }, []);
 
   const handleLogout = () => {
@@ -65,6 +76,7 @@ export default function Layout() {
   const navItems = [
     { to: "/", label: "资源看板" },
     { to: "/my", label: "我的容器" },
+    ...(nodeRole !== "worker" ? [{ to: "/jobs", label: "任务队列" }] : []),
     { to: "/workspace", label: "工作区" },
     { to: "/notifications", label: "通知" },
     { to: "/profile", label: "个人资料" },

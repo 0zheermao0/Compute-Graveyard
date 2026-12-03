@@ -20,6 +20,7 @@ interface MergeTarget {
   node_id: string | null;
   node_name?: string | null;
   gpu_ids: string;
+  mem_limit_gb?: number | null;
   expires_at: string;
 }
 
@@ -30,7 +31,14 @@ export interface GpuSharingRow {
   selectable: boolean;
   external_occupied?: boolean;
   unknown_occupant_count?: number;
+  external_container_names?: string[];
   worker_shareable?: boolean;
+  mode?: "preemptive_ssh" | "queued_batch";
+  draining?: boolean;
+  drain_reason?: string | null;
+  active_batch_job_id?: number | null;
+  active_batch_job_name?: string | null;
+  active_batch_username?: string | null;
 }
 
 interface ApplyModalProps {
@@ -47,6 +55,7 @@ interface CreatedContainer {
   ssh_host?: string | null;
   access_host?: string | null;
   node_name?: string | null;
+  mem_limit_gb?: number | null;
   extra_ports?: Record<string, number>;
   service_urls?: Record<string, string>;
 }
@@ -57,6 +66,7 @@ interface ApplyApiContainer {
   ssh_host?: string | null;
   access_host?: string | null;
   node_name?: string | null;
+  mem_limit_gb?: number | null;
   extra_ports?: Record<string, number> | null;
   service_urls?: Record<string, string> | null;
 }
@@ -77,14 +87,33 @@ interface GpuChoice {
   state: GpuChoiceState;
 }
 
-const sharingChoice = (row: GpuSharingRow | undefined, available: boolean, ownedFull = false, remoteSpecificNew = false): Pick<GpuChoice, "detail" | "selectable" | "state"> => {
+export const sharingChoice = (row: GpuSharingRow | undefined, available: boolean, ownedFull = false, remoteSpecificNew = false, allowShare = true): Pick<GpuChoice, "detail" | "selectable" | "state"> => {
   if (!available) return { detail: "节点离线或不可调度（不可选）", selectable: false, state: "unavailable" };
   if (!row) return { detail: "共享状态不可用", selectable: false, state: "unavailable" };
+  if (row.mode === "queued_batch") {
+    return {
+      detail: row.draining
+        ? "排队任务专用卡（原 SSH 排空中 · 请前往「任务队列」提交）"
+        : "排队任务专用卡（不支持 SSH 申请 · 请前往「任务队列」提交）",
+      selectable: false,
+      state: "unavailable",
+    };
+  }
+  if (row.active_batch_job_id != null || row.active_batch_job_name) {
+    return {
+      detail: `正在排空排队任务「${row.active_batch_job_name || row.active_batch_job_id}」（待结束后可选）`,
+      selectable: false,
+      state: "unavailable",
+    };
+  }
+  if (!allowShare && row.occupant_count > 0) return { detail: "当前不支持 GPU 共用申请", selectable: false, state: "unavailable" };
   const full = row.occupant_count >= row.max_sharing;
   if (full && ownedFull && !row.external_occupied) return { detail: "已满额（本人已占用，可申请合并）", selectable: true, state: "shareable" };
   if (full) return { detail: `已占满（${row.occupant_count} / ${row.max_sharing}，不可选）`, selectable: false, state: "full" };
   if (row.external_occupied && remoteSpecificNew && row.worker_shareable === true && row.unknown_occupant_count === 0 && row.occupant_count > 0 && row.max_sharing > 0) return { detail: `已占用，需在 Worker 系统同意（${row.occupant_count} / ${row.max_sharing}）`, selectable: true, state: "shareable" };
-  if (row.external_occupied) return { detail: "其他系统或未知容器占用（不可选）", selectable: false, state: "external" };
+  if (row.external_occupied) return { detail: row.external_container_names?.length
+    ? `未纳管容器 ${row.external_container_names.join("、")} 占用（不可选）`
+    : "其他系统或未知容器占用（不可选）", selectable: false, state: "external" };
   if (!row.selectable) return { detail: "当前不可选", selectable: false, state: "unavailable" };
   if (row.occupant_count > 0) return { detail: `已占用 ${row.occupant_count} 人 / 上限 ${row.max_sharing} · 可申请共用，需占用者同意`, selectable: true, state: "shareable" };
   return { detail: "空闲 · 可直接申请", selectable: true, state: "free" };
@@ -101,6 +130,8 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
   const [targetId, setTargetId] = useState<number | null>(null);
   const [cpuOnly, setCpuOnly] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
+  const [memLimitInput, setMemLimitInput] = useState("");
+  const [memEdited, setMemEdited] = useState(false);
   const [leaseDays, setLeaseDays] = useState(3);
   const [policy, setPolicy] = useState<ApplicationPolicy | null>(null);
   const [policyError, setPolicyError] = useState("");
@@ -196,6 +227,45 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
   const localUnavailable = effectivePlacement === "local" && (!localNode?.online || !localNode.schedulable);
   const effectiveNodeId = merging ? targetNodeId : nodeId;
 
+  const effectiveGpuCount = merging ? existingGpuIds.size + selected.length : cpuOnly ? 0 : selected.length;
+  const globalMemGb = useMemo(() => {
+    if (!policy) return 0;
+    const cap = policy.max_container_memory_gb || 1024;
+    if (effectiveGpuCount > 0) {
+      return Math.min(cap, Math.max(1, policy.gpu_mem_gb_per_gpu * effectiveGpuCount));
+    }
+    const raw = !merging && cpuOnly ? policy.cpu_mem_gb : policy.gpu_mem_gb_per_gpu;
+    return Math.min(cap, Math.max(1, raw));
+  }, [policy, effectiveGpuCount, merging, cpuOnly]);
+  const maxMemGb = useMemo(() => {
+    if (!policy) return 0;
+    const cap = policy.max_container_memory_gb || 1024;
+    if (policy.max_memory_gb != null) {
+      return Math.min(cap, Math.max(1, policy.max_memory_gb));
+    }
+    return globalMemGb;
+  }, [policy, globalMemGb]);
+  const defaultMemGb = useMemo(() => {
+    if (!maxMemGb) return 0;
+    if (merging) {
+      return Math.min(maxMemGb, Math.max(globalMemGb, target?.mem_limit_gb ?? 0));
+    }
+    return Math.min(globalMemGb, maxMemGb);
+  }, [maxMemGb, globalMemGb, merging, target?.mem_limit_gb]);
+
+  useEffect(() => {
+    if (!defaultMemGb) return;
+    if (!memEdited) setMemLimitInput(String(defaultMemGb));
+  }, [defaultMemGb, memEdited]);
+
+  const parsedMemGb = memLimitInput.trim() === "" ? NaN : Number(memLimitInput.trim());
+  const memValid = Boolean(policy && maxMemGb >= 1 && Number.isSafeInteger(parsedMemGb) && parsedMemGb >= 1 && parsedMemGb <= maxMemGb);
+  const memoryPresets = useMemo(() => {
+    if (!maxMemGb) return [];
+    const candidates = [4, 8, 16, 32, 64, 128, 256, 512, defaultMemGb, maxMemGb];
+    return Array.from(new Set(candidates.filter((value) => value >= 1 && value <= maxMemGb))).sort((a, b) => a - b);
+  }, [maxMemGb, defaultMemGb]);
+
   const gpuChoices = useMemo<GpuChoice[]>(() => {
     if (merging) {
       const sharing = new Map((targetNode?.gpu_sharing ?? []).map((row) => [row.gpu_index, row]));
@@ -205,7 +275,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
         return {
           index: gpu.index,
           label: `GPU ${gpu.index} · ${gpu.name}`,
-          ...sharingChoice(status, Boolean(targetNode?.online && targetNode.schedulable), occupiedByMe),
+          ...sharingChoice(status, Boolean(targetNode?.online && targetNode.schedulable), occupiedByMe, false, policy?.gpu_share_allowed ?? false),
         };
       });
     }
@@ -214,7 +284,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
       return rows.map((row) => ({
         index: row.gpu_index,
         label: `GPU ${row.gpu_index}`,
-        ...sharingChoice(row, Boolean(localNode?.online && localNode.schedulable)),
+        ...sharingChoice(row, Boolean(localNode?.online && localNode.schedulable), false, false, policy?.gpu_share_allowed ?? false),
       }));
     }
     if (effectivePlacement === "specific") {
@@ -225,7 +295,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
         return {
           index: gpu.index,
           label: `GPU ${gpu.index} · ${gpu.name}`,
-          ...sharingChoice(status, Boolean(node?.online && node.schedulable), false, Boolean(isMaster && node && !node.is_local)),
+          ...sharingChoice(status, Boolean(node?.online && node.schedulable), false, Boolean(isMaster && node && !node.is_local), policy?.gpu_share_allowed ?? false),
         };
       });
     }
@@ -238,9 +308,12 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
         const sharing = new Map(node.gpu_sharing.map((row) => [row.gpu_index, row]));
         return Array.from(required).every((gpuId) => {
           const status = sharing.get(gpuId);
+          if (!status || status.mode === "queued_batch" || status.active_batch_job_id != null || status.active_batch_job_name) {
+            return false;
+          }
           return available.has(gpuId) && (node.is_local
-            ? Boolean(status?.selectable && !status.external_occupied)
-            : Boolean(status && status.selectable && !status.external_occupied && status.occupant_count === 0));
+            ? Boolean(status.selectable && !status.external_occupied && (policy?.gpu_share_allowed || status.occupant_count === 0))
+            : Boolean(status.selectable && !status.external_occupied && status.occupant_count === 0));
         });
       });
       return {
@@ -251,7 +324,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
         state: "aggregate" as const,
       };
     });
-  }, [gpuSharing, localNode, nodeId, nodes, effectivePlacement, selected, merging, isMaster, targetNode, target?.gpu_ids, targetNodeId, targets]);
+  }, [gpuSharing, localNode, nodeId, nodes, effectivePlacement, selected, merging, isMaster, targetNode, target?.gpu_ids, targetNodeId, targets, policy]);
 
   const setMode = (mode: ApplyMode) => {
     applyModeChanged.current = true;
@@ -260,6 +333,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
       setTargetId(null);
       setSelected([]);
       setCpuOnly(false);
+      setMemEdited(false);
       setError("");
     }
     focusAfterCollapse.current = "mode";
@@ -315,6 +389,10 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
       setError("所选 GPU 已不可用，请重新选择");
       return;
     }
+    if (!memValid) {
+      setError(`容器内存须为 1–${maxMemGb} GB 的整数`);
+      return;
+    }
     setLoading(true);
     setError("");
     try {
@@ -327,6 +405,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
           placement_mode: effectivePlacement,
           node_id: effectivePlacement === "specific" ? effectiveNodeId : null,
           target_container_id: merging ? targetId : null,
+          mem_limit_gb: parsedMemGb,
         }),
       });
       setSubmittedMode(applyMode);
@@ -341,6 +420,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
         ssh_host: container.ssh_host,
         access_host: container.access_host,
         node_name: container.node_name,
+        mem_limit_gb: container.mem_limit_gb,
         extra_ports: container.extra_ports ?? undefined,
         service_urls: container.service_urls ?? undefined,
       });
@@ -423,6 +503,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
             {submittedMode === "merge" ? <p className="modal-hint">新增 GPU 已合并至原容器，容器内文件及 /workspace 保留；原运行进程已停止，到期时间不变。</p> : <p className="created-tagline">升华还是埋没，看自己的造化。</p>}
             <p><strong>请妥善保存以下信息，关闭后可在「我的容器」中查看。</strong></p>
             {created.node_name && <div className="created-row"><span>计算节点:</span><code>{created.node_name}</code></div>}
+            {created.mem_limit_gb != null && <div className="created-row"><span>内存上限:</span><code>{created.mem_limit_gb} GB</code></div>}
             <div className="created-row"><span>SSH 端口:</span><code>{created.ssh_port}</code></div>
             <div className="created-row"><span>SSH 密码:</span><code>{created.ssh_password}</code><button type="button" className="btn-copy" onClick={() => navigator.clipboard.writeText(created.ssh_password)}>复制</button></div>
             {created.extra_ports && Object.keys(created.extra_ports).length > 0 && (
@@ -443,7 +524,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
   }
 
   const hasAnyGpu = gpuChoices.length > 0;
-  const submitDisabled = loading || !policy || (!merging && leaseDays > maxLeaseDays) || localUnavailable || (merging && (targetsLoading || !target || !targetNode?.online || !targetNode.schedulable)) || (effectivePlacement === "specific" && !effectiveNodeId) || ((merging || !cpuOnly) && (!hasAnyGpu || selected.length === 0 || selected.some((id) => !gpuChoices.find((choice) => choice.index === id && choice.selectable))));
+  const submitDisabled = loading || !policy || !memValid || (!merging && leaseDays > maxLeaseDays) || localUnavailable || (merging && (targetsLoading || !target || !targetNode?.online || !targetNode.schedulable)) || (effectivePlacement === "specific" && !effectiveNodeId) || ((merging || !cpuOnly) && (!hasAnyGpu || selected.length === 0 || selected.some((id) => !gpuChoices.find((choice) => choice.index === id && choice.selectable))));
   const availableGpuCount = gpuChoices.filter((choice) => choice.selectable).length;
   const placementSummary = merging ? targetNode?.node_name || target?.node_name || "待选择容器" : effectivePlacement === "auto" ? "自动调度" : effectivePlacement === "local" ? localNode?.node_name || "本机节点" : nodes.find((node) => node.node_id === nodeId)?.node_name || "待选择节点";
 
@@ -468,7 +549,7 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
             {merging ? (
               <div className="form-group">
                 <label htmlFor="merge-target">目标容器</label>
-                <select id="merge-target" className="node-select" value={targetId ?? ""} onChange={(e) => { setTargetId(e.target.value ? Number(e.target.value) : null); setSelected([]); setError(""); if (e.target.value) { focusAfterCollapse.current = "node"; setNodeExpanded(false); } }} disabled={targetsLoading || !!targetsError}>
+                <select id="merge-target" className="node-select" value={targetId ?? ""} onChange={(e) => { setTargetId(e.target.value ? Number(e.target.value) : null); setSelected([]); setMemEdited(false); setError(""); if (e.target.value) { focusAfterCollapse.current = "node"; setNodeExpanded(false); } }} disabled={targetsLoading || !!targetsError}>
                   <option value="">{targetsLoading ? "正在加载容器…" : "请选择已有容器"}</option>
                   {eligibleTargets.map((container) => {
                     const node = nodes.find((item) => item.node_id === (container.node_id || localNode?.node_id));
@@ -492,10 +573,11 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
           <section className="apply-section" aria-labelledby="apply-resource-title">
             <div className="apply-section-heading"><span className="apply-step">{merging || isMaster ? "03" : "02"}</span><div><h3 id="apply-resource-title">计算资源</h3><p>{merging ? "选择要追加的 GPU。" : "按需选择 GPU，也可使用纯 CPU 环境。"}</p></div></div>
             {!isMaster && localUnavailable && <p className="form-error" role="alert">本机节点当前不可用，暂无法申请容器。</p>}
-            {!merging && <div className="form-group"><label className="checkbox-label"><input type="checkbox" checked={cpuOnly} onChange={(e) => setCpuOnly(e.target.checked)} />纯 CPU 容器（无 GPU）</label></div>}
+            {!merging && <div className="form-group"><label className="checkbox-label"><input type="checkbox" checked={cpuOnly} onChange={(e) => { setCpuOnly(e.target.checked); setMemEdited(false); }} />纯 CPU 容器（无 GPU）</label></div>}
             {(merging || !cpuOnly) && <div className="form-group">
               <div className="apply-field-heading"><span id="apply-gpu-label">选择 GPU（可多选）</span><span className="apply-count">已选 {selected.length} · 可选 {availableGpuCount}</span></div>
               <p className="modal-hint gpu-share-hint">{merging ? "可选择目标容器尚未分配的 GPU；满额但本人已占用的卡也可申请。共用 GPU 需等待占用者同意，实际可用性以提交结果为准。" : isMaster ? "自动调度仅选择远端空闲 GPU；指定远端节点可申请共用已验证且未满额的 Worker 本地容器占用 GPU，需在 Worker 系统同意；未知或混合占用不可选。" : "选择本机可用 GPU；已占用的卡可能需要等待占用者同意共用。"}</p>
+              {policy && !policy.gpu_share_allowed && <p className="modal-hint">当前仅支持申请空闲 GPU，不支持共用申请。</p>}
               <div className="gpu-checkboxes gpu-share-list" role="group" aria-labelledby="apply-gpu-label">
                 {!hasAnyGpu ? <p className="no-free">{merging ? target ? "目标节点没有可新增的 GPU" : "请先选择目标容器" : "当前选择下无法检测到 GPU"}</p> : gpuChoices.map((choice) => (
                   <label key={choice.index} className={`checkbox-label gpu-share-row apply-gpu-${choice.state} ${choice.selectable ? "" : "gpu-share-disabled"}`}>
@@ -505,10 +587,70 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
                 ))}
               </div>
             </div>}
+            <div className="form-group apply-memory-group">
+              <div className="apply-field-heading">
+                <label htmlFor="apply-memory-input">容器内存上限（GB）</label>
+                <span className="apply-count">
+                  {policy
+                    ? policy.max_memory_gb != null
+                      ? `个人上限 ${maxMemGb} GB`
+                      : `当前上限 ${maxMemGb} GB（全局策略）`
+                    : "正在加载…"}
+                </span>
+              </div>
+              <div className="apply-memory-controls">
+                <div className="apply-memory-input-wrap">
+                  <input
+                    id="apply-memory-input"
+                    type="number"
+                    min={1}
+                    max={maxMemGb || 1024}
+                    step={1}
+                    value={memLimitInput}
+                    disabled={!policy || loading}
+                    onChange={(e) => {
+                      setMemEdited(true);
+                      setMemLimitInput(e.target.value);
+                    }}
+                  />
+                  <span>GB</span>
+                </div>
+                {memoryPresets.length > 0 && (
+                  <div className="apply-memory-presets" role="group" aria-label="快捷选择内存">
+                    {memoryPresets.map((gb) => (
+                      <button
+                        key={gb}
+                        type="button"
+                        aria-pressed={parsedMemGb === gb}
+                        className={`apply-memory-preset ${parsedMemGb === gb ? "active" : ""}`}
+                        disabled={!policy || loading}
+                        onClick={() => {
+                          setMemEdited(true);
+                          setMemLimitInput(String(gb));
+                        }}
+                      >
+                        {gb} GB
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="modal-hint apply-memory-hint">
+                {policy
+                  ? policy.max_memory_gb != null
+                    ? `管理员已为您设置单容器最高 ${maxMemGb} GB 内存（默认建议 ${defaultMemGb} GB）；范围 1–${maxMemGb} GB。`
+                    : `当前沿用全局策略（默认 ${defaultMemGb} GB），可在 1–${maxMemGb} GB 间调整。`
+                  : "正在读取内存策略…"}
+                {merging && target?.mem_limit_gb != null ? ` 原容器当前内存为 ${target.mem_limit_gb} GB。` : ""}
+              </p>
+              {policy && memLimitInput.trim() !== "" && !memValid && (
+                <p className="form-error" role="alert">容器内存须为 1–{maxMemGb} GB 的整数。</p>
+              )}
+            </div>
           </section>
           {!merging && <section className="apply-section" aria-labelledby="apply-lease-title"><div className="apply-section-heading"><span className="apply-step">{isMaster ? "04" : "03"}</span><div><h3 id="apply-lease-title">使用期限</h3><p>{policy ? `选择容器租期，最长 ${maxLeaseDays} 天。` : policyError ? "暂无法加载使用期限。" : "正在加载使用期限…"}</p></div></div><div className="lease-days-row" role="group" aria-label="选择租期">{Array.from({ length: maxLeaseDays }, (_, index) => index + 1).map((day) => <button key={day} type="button" aria-pressed={leaseDays === day} className={`lease-day-btn ${leaseDays === day ? "active" : ""}`} onClick={() => setLeaseDays(day)}>{day} 天</button>)}</div></section>}
           {policyError && <div className="form-error" role="alert">{policyError} <button type="button" className="btn btn-ghost" onClick={() => setPolicyAttempt((attempt) => attempt + 1)}>重试</button></div>}
-          <div className="apply-summary"><span>申请概览</span><strong>{placementSummary} · {merging || !cpuOnly ? `${selected.length} 块 GPU` : "纯 CPU"}{!merging && (policy ? ` · ${Math.min(leaseDays, maxLeaseDays)} 天` : " · 期限待加载")}</strong></div>
+          <div className="apply-summary"><span>申请概览</span><strong>{placementSummary} · {merging || !cpuOnly ? `${selected.length} 块 GPU` : "纯 CPU"}{policy ? ` · ${memValid ? `${parsedMemGb} GB 内存` : "内存待调整"}` : ""}{!merging && (policy ? ` · ${Math.min(leaseDays, maxLeaseDays)} 天` : " · 期限待加载")}</strong></div>
           {!merging && <p className="modal-hint apply-footnote">SSH 与常用端口随机映射，密码自动分配；个人目录挂载至 /workspace</p>}
           {error && <div className="form-error" role="alert">{error}</div>}
           <div className="modal-actions"><button type="button" className="btn" onClick={handleClose}>取消</button><button type="submit" className="btn btn-primary" disabled={submitDisabled} aria-busy={loading}>{loading ? "申请中…" : merging ? "确认合并 GPU" : "确认申请"}</button></div>

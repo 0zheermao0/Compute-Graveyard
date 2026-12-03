@@ -713,6 +713,52 @@ def _reconcile_pending_remote_shares():
                 db.close()
 
 
+def _tick_batch_jobs():
+    if NODE_ROLE not in {"standalone", "master"}:
+        return
+    from app.batch_scheduler import tick_batch_jobs
+    db = None
+    try:
+        db = SessionLocal()
+        tick_batch_jobs(db)
+    except Exception:
+        logger.exception("排队式批量任务调度周期失败")
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                logger.exception("排队任务调度回滚数据库会话失败")
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                logger.exception("排队任务调度关闭数据库会话失败")
+
+
+def _recover_batch_jobs():
+    if NODE_ROLE not in {"standalone", "master"}:
+        return
+    from app.batch_scheduler import recover_batch_jobs
+    db = None
+    try:
+        db = SessionLocal()
+        recover_batch_jobs(db)
+    except Exception:
+        logger.exception("启动恢复排队任务失败")
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+
 def start_scheduler():
     if scheduler.running:
         return
@@ -722,6 +768,8 @@ def start_scheduler():
     scheduler.add_job(_enforce_disk_quotas, IntervalTrigger(minutes=DISK_QUOTA_SCAN_INTERVAL_MINUTES), id="disk-quota", max_instances=1, coalesce=True)
     scheduler.add_job(_reclaim_idle_gpu_containers, IntervalTrigger(minutes=5), id="idle-gpu-reclaim", max_instances=1, coalesce=True)
     scheduler.add_job(_recover_pending_merges, IntervalTrigger(minutes=5), id="recover-gpu-merges", max_instances=1, coalesce=True)
+    if NODE_ROLE in {"standalone", "master"}:
+        scheduler.add_job(_tick_batch_jobs, IntervalTrigger(seconds=10), id="batch-jobs-tick", max_instances=1, coalesce=True)
     if NODE_ROLE == "master":
         scheduler.add_job(_reconcile_pending_remote_shares, IntervalTrigger(minutes=1), id="reconcile-remote-shares", max_instances=1, coalesce=True)
     scheduler.start()

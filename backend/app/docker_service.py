@@ -283,8 +283,8 @@ def merge_container_gpus(container_id: str, name: str, username: str, old_gpu_id
             image.id, name=new_name, detach=True,
             device_requests=[docker.types.DeviceRequest(driver="nvidia", device_ids=[str(i) for i in sorted(gpu_ids)], capabilities=[["gpu"]])],
             ports=expected, volumes=volumes, environment=env, labels=labels,
-            mem_limit=int(host.get("Memory") or 0) if shrink else max(int(host.get("Memory") or 0), mem_limit_gb * 1024 ** 3),
-            memswap_limit=int(host.get("MemorySwap") or 0) if shrink else (max(int(host.get("MemorySwap") or 0), mem_limit_gb * 2 * 1024 ** 3) if int(host.get("MemorySwap") or 0) != -1 else -1),
+            mem_limit=int(host.get("Memory") or 0) if shrink else mem_limit_gb * 1024 ** 3,
+            memswap_limit=int(host.get("MemorySwap") or 0) if shrink else (mem_limit_gb * 2 * 1024 ** 3 if int(host.get("MemorySwap") or 0) != -1 else -1),
             shm_size=int(host.get("ShmSize") or 0) or "32g",
             working_dir=config.get("WorkingDir") or None, user=config.get("User") or None,
             command=config.get("Cmd") or None, entrypoint=config.get("Entrypoint") or None,
@@ -380,9 +380,29 @@ def list_managed_containers(include_request_id: bool = False) -> List[Dict[str, 
     try:
         client = get_docker_client()
         rows = []
-        for container in client.containers.list(all=True, filters={"label": "compute-graveyard.managed=true"}):
-            ports = container.attrs.get("NetworkSettings", {}).get("Ports") or {}
+        # 旧版本创建的容器没有管理标签；不能因标签缺失漏报实际占用。
+        for container in client.containers.list(all=True):
             labels = container.attrs.get("Config", {}).get("Labels") or {}
+            managed = labels.get("compute-graveyard.managed") == "true"
+            # 管理服务的 GPU=all 仅用于 nvidia-smi 监控，不是用户算力占用。
+            # 仅排除 Compose 明确标识的本系统管理服务，真实外部 GPU 容器仍盘点。
+            if (not managed and container.name == "lab-gpu-manager"
+                    and labels.get("com.docker.compose.service") == "lab-gpu-manager"):
+                continue
+            requests = container.attrs.get("HostConfig", {}).get("DeviceRequests") or []
+            gpu_requests = [request for request in requests
+                            if any("gpu" in caps for caps in request.get("Capabilities", []))]
+            if not managed and not container.name.startswith(("labgpu-", "labcpu-")) and not gpu_requests:
+                continue
+            gpu_ids = labels.get("compute-graveyard.gpu_ids")
+            if gpu_ids is None:
+                device_ids = {str(value) for request in gpu_requests for value in request.get("DeviceIDs") or []}
+                if any(request.get("Count") == -1 for request in gpu_requests):
+                    device_ids.update(str(gpu["index"]) for gpu in get_gpu_info())
+                if any(not value.isdigit() for value in device_ids):
+                    raise RuntimeError("无法将 Docker GPU 设备标识映射到看板索引")
+                gpu_ids = ",".join(sorted(device_ids, key=int))
+            ports = container.attrs.get("NetworkSettings", {}).get("Ports") or {}
             extra_ports = {}
             ssh_port = 0
             for port, bindings in ports.items():
@@ -394,12 +414,19 @@ def list_managed_containers(include_request_id: bool = False) -> List[Dict[str, 
                     ssh_port = host_port
                 else:
                     extra_ports[str(container_port)] = host_port
+            kind = labels.get("compute-graveyard.kind", "ssh")
+            job_id_raw = labels.get("compute-graveyard.job_id")
+            batch_job_id = int(job_id_raw) if job_id_raw and str(job_id_raw).isdigit() else None
             rows.append({
                 "container_id": container.id,
                 "name": container.name,
                 "status": "merging" if container.name.endswith("-merge-old") else container.status,
                 "username": labels.get("compute-graveyard.username", ""),
-                "gpu_ids": labels.get("compute-graveyard.gpu_ids", ""),
+                "gpu_ids": gpu_ids,
+                "kind": kind,
+                **({"batch_job_id": batch_job_id} if batch_job_id is not None else {}),
+                **({"job_uid": labels.get("compute-graveyard.job_uid")} if labels.get("compute-graveyard.job_uid") else {}),
+                **({"legacy_unlabeled": True} if not any(key.startswith("compute-graveyard.") for key in labels) else {}),
                 **({"request_id": labels.get("compute-graveyard.request_id")} if include_request_id else {}),
                 "ssh_port": ssh_port,
                 "extra_ports": extra_ports,

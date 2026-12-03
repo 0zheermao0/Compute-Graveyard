@@ -4,18 +4,16 @@ import secrets
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_user
+from app.auth import get_current_user, get_personal_user
 from app.config import NODE_ID, NODE_NAME, NODE_PUBLIC_HOST
 from app.database import get_db
-from app.database_models import ContainerModel, PersonalTokenModel, UserModel
+from app.database_models import ContainerModel, PersonalTokenModel
 from app.models import GPUInfo
 from app.node_service import aggregate_inventories
 
 router = APIRouter()
-security = HTTPBearer(auto_error=False)
 
 
 class PersonalTokenCreate(BaseModel):
@@ -44,25 +42,13 @@ class PersonalContainer(BaseModel):
     status: str
     expires_at: datetime
     gpu_ids: str
+    mem_limit_gb: int | None = None
     gpus: list[GPUInfo]
     access_host: str | None
     ssh_port: int
     ssh_password: str | None
     extra_ports: dict[str, int] | None
     service_scheme: str
-
-
-def get_personal_user(credentials: HTTPAuthorizationCredentials = Depends(security), db=Depends(get_db)):
-    if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials.startswith("cgpat_"):
-        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
-    digest = hashlib.sha256(credentials.credentials.encode()).hexdigest()
-    row = db.query(PersonalTokenModel).filter(PersonalTokenModel.token_hash == digest).first()
-    if not row or row.revoked_at or row.expires_at <= datetime.now():
-        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
-    user = db.get(UserModel, row.user_id)
-    if not user or (not user.approved and user.role != "admin"):
-        raise HTTPException(status_code=401, detail="无效的个人 API 凭据")
-    return user
 
 
 @router.post("/tokens", response_model=PersonalTokenCreated, status_code=201)
@@ -98,7 +84,20 @@ def revoke_personal_token(token_id: int, user=Depends(get_current_user), db=Depe
 
 @router.get("/docs")
 def personal_api_docs(user=Depends(get_current_user)):
-    return {"authentication": "Create a token with JWT at POST /api/personal/tokens; send the token as Authorization: Bearer <token> to GET /api/personal/containers. The token is shown only once. Use GET /api/personal/tokens to list metadata and DELETE /api/personal/tokens/{token_id} to revoke. Use your current site's origin as API origin; do not put the token in a URL. GPU metrics are node-level snapshots, not per-container measurements; offline or unavailable GPUs have no metrics."}
+    return {
+        "authentication": "Create a token with JWT at POST /api/personal/tokens; send it as Authorization: Bearer <token>. Existing tokens also support resource queries and applications. The token is shown only once. Token management requires JWT. Use your current site's origin as API origin; do not put the token in a URL.",
+        "endpoints": {
+            "containers": "GET /api/personal/containers: your running containers and connection credentials; GPU metrics are node-level snapshots, not per-container measurements.",
+            "available": "GET /api/dashboard/available: online schedulable nodes, idle GPU metrics and system load. GPUs exclude occupied, shared and externally occupied cards. Nodes with no idle GPUs remain listed for CPU applications; system load does not guarantee available CPU capacity.",
+            "policy": "GET /api/containers/application-policy: your current GPU/CPU lease limits and container memory limits.",
+            "apply": "POST /api/containers/apply: uses the same quotas, scheduling and sharing approvals as the website (supports optional mem_limit_gb within your memory limit). Check pending_share_approval in the response. Availability is a snapshot and is rechecked when applying.",
+            "batch_policy": "GET /api/batch-jobs/policy: allowed images, timeout/queue limits, and per-node queued_batch GPU availability.",
+            "batch_submit": "POST /api/batch-jobs: submit a validated batch experiment job to queued_batch GPUs.",
+            "batch_list": "GET /api/batch-jobs?scope=mine|queue: list your batch jobs or view the cluster FIFO queue.",
+            "batch_logs_and_download": "GET /api/batch-jobs/{id}/logs, /artifacts, /download: inspect logs and extract artifacts saved to your workspace.",
+        },
+        "apply_example": {"node_id": "<node_id from available>", "placement_mode": "specific", "gpu_ids": [0], "lease_days": 1, "cpu_only": False},
+    }
 
 
 @router.get("/containers", response_model=list[PersonalContainer])
@@ -120,6 +119,7 @@ def personal_containers(response: Response, user=Depends(get_personal_user), db=
             id=row.id, name=row.name, container_id=row.container_id,
             node_id=row.node_id or NODE_ID, node_name=row.node_name or NODE_NAME,
             status=row.status, expires_at=row.expires_at, gpu_ids=row.gpu_ids or "",
+            mem_limit_gb=getattr(row, "mem_limit_gb", None),
             gpus=[metrics[index] for index in gpu_indices if index in metrics],
             access_host=row.access_host or NODE_PUBLIC_HOST, ssh_port=row.ssh_port,
             ssh_password=row.ssh_password, extra_ports=json.loads(row.extra_ports) if row.extra_ports else None,

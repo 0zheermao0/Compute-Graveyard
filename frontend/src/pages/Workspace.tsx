@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import Editor, { loader } from "@monaco-editor/react";
-import { fetcher, fetcherText } from "../api/client";
+import { fetcher, fetcherText, triggerApiDownload } from "../api/client";
 import "./Workspace.css";
 
 // 预加载 Monaco 编辑器以减少首次打开等待时间
@@ -64,7 +65,22 @@ function quotaPercent(quota: QuotaStatus): number {
 }
 
 export default function Workspace() {
-  const [currentPath, setCurrentPath] = useState("");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [currentPath, setCurrentPathState] = useState(() => (searchParams.get("path") || "").replace(/^\/+|\/+$/g, ""));
+  const setCurrentPath = useCallback((next: string) => {
+    const cleaned = next.replace(/^\/+|\/+$/g, "");
+    setCurrentPathState(cleaned);
+    if (cleaned) {
+      setSearchParams({ path: cleaned }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  }, [setSearchParams]);
+  useEffect(() => {
+    const paramPath = (searchParams.get("path") || "").replace(/^\/+|\/+$/g, "");
+    setCurrentPathState((prev) => (prev === paramPath ? prev : paramPath));
+  }, [searchParams]);
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
   const [items, setItems] = useState<WorkspaceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -330,7 +346,26 @@ export default function Workspace() {
                       {item.is_dir && (
                         <button type="button" className="btn btn-frosted btn-sm" onClick={() => handleOpenVSCode(item.path)}>VS Code</button>
                       )}
-
+                      <button
+                        type="button"
+                        className="btn btn-frosted btn-sm"
+                        disabled={downloadingPath === item.path}
+                        onClick={async () => {
+                          setDownloadingPath(item.path);
+                          try {
+                            await triggerApiDownload(
+                              `/workspace/download?path=${encodeURIComponent(item.path)}`,
+                              item.is_dir ? `${item.name}.tar.gz` : item.name,
+                            );
+                          } catch (e) {
+                            alert(e instanceof Error ? e.message : "下载失败");
+                          } finally {
+                            setDownloadingPath(null);
+                          }
+                        }}
+                      >
+                        {downloadingPath === item.path ? "下载中…" : item.is_dir ? "打包下载" : "下载"}
+                      </button>
                       <button type="button" className="btn btn-frosted btn-sm btn-danger" onClick={() => setDeletePath(item.path)}>删除</button>
                     </td>
                   </tr>

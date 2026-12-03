@@ -9,13 +9,51 @@ from pydantic import BaseModel
 
 from app.auth import get_current_admin
 from app.database import get_db
-from app.database_models import UserModel, ContainerModel, LeaseRecordModel, ComputeNodeModel, UserNotificationModel
-from app.models import UserCreate, UserResponse
+from app.database_models import (
+    BatchJobModel,
+    ComputeNodeModel,
+    ContainerModel,
+    GpuModeModel,
+    LeaseRecordModel,
+    UserModel,
+    UserNotificationModel,
+)
+from app.models import GpuModeUpdateRequest, UserCreate, UserResponse
 from app.auth import get_password_hash
+from app.batch_job_service import (
+    ALL_ACTIVE_BATCH_STATUSES,
+    queue_positions_map,
+    request_cancel_batch_job,
+    serialize_batch_job,
+)
+from app.batch_scheduler import tick_batch_jobs
 from app.container_lifecycle import merge_cleanup_pending, remove_container_record
+from app.gpu_mode_service import (
+    GPU_MODE_PREEMPTIVE_SSH,
+    GPU_MODE_QUEUED_BATCH,
+    active_batch_jobs_by_gpu,
+    compute_drain_state,
+    get_node_gpu_modes,
+    parse_gpu_id_list,
+    runtime_batch_gpu_ids,
+    runtime_ssh_gpu_ids,
+    set_node_gpu_mode,
+)
 from app.share_lifecycle import reject_shares_for_exit, synchronized_occupancy_exit
 from app.settings_service import SettingsValues, load_settings, save_settings
-from app.config import DEFAULT_DISK_QUOTA_BYTES, MAX_REPUTATION_SCORE, NODE_ID, NODE_ROLE
+from app.config import (
+    DEFAULT_BATCH_ALLOWED_IMAGES,
+    DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER,
+    DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER,
+    DEFAULT_BATCH_MAX_TIMEOUT_HOURS,
+    DEFAULT_BATCH_MEM_GB_PER_GPU,
+    DEFAULT_BATCH_TIMEOUT_HOURS,
+    DEFAULT_DISK_QUOTA_BYTES,
+    MAX_CONTAINER_MEMORY_GB,
+    MAX_REPUTATION_SCORE,
+    NODE_ID,
+    NODE_ROLE,
+)
 from app.node_service import aggregate_inventories, inventory_for_node, node_response, normalize_public_host, stop_on_node
 from app.remote_agent import RemoteAgentClient, RemoteAgentError, normalize_agent_base_url
 from app.quota_service import quota_status, quota_status_payload, refresh_user_quota
@@ -120,6 +158,11 @@ def delete_node(node_id: str, admin=Depends(get_current_admin), db=Depends(get_d
         return {"message": "节点不存在"}
     if db.query(ContainerModel).filter(ContainerModel.node_id == node_id, ContainerModel.status != "removed").count():
         raise HTTPException(status_code=400, detail="节点仍有关联容器，不能删除")
+    if db.query(BatchJobModel).filter(
+        BatchJobModel.status.in_(ALL_ACTIVE_BATCH_STATUSES),
+        (BatchJobModel.assigned_node_id == node_id) | (BatchJobModel.requested_node_id == node_id),
+    ).count():
+        raise HTTPException(status_code=409, detail="节点仍有排队或运行中的批量任务，不能删除")
     try:
         payload = RemoteAgentClient(node.base_url, node.agent_token).workspace_data()
     except RemoteAgentError as exc:
@@ -130,6 +173,7 @@ def delete_node(node_id: str, admin=Depends(get_current_admin), db=Depends(get_d
         raise HTTPException(status_code=502, detail="无法确认节点 Master 工作区数据状态")
     if payload["has_workspace_data"]:
         raise HTTPException(status_code=409, detail="节点仍保留 Master 工作区数据，不能删除")
+    db.query(GpuModeModel).filter(GpuModeModel.node_id == node_id).delete(synchronize_session=False)
     db.delete(node)
     db.commit()
     return {"message": "节点已删除"}
@@ -153,6 +197,140 @@ def test_node(node_id: str, admin=Depends(get_current_admin), db=Depends(get_db)
 def nodes_inventory(admin=Depends(get_current_admin), db=Depends(get_db)):
     _require_master()
     return aggregate_inventories(db)
+
+
+@router.get("/gpu-modes")
+def list_gpu_modes(admin=Depends(get_current_admin), db=Depends(get_db)):
+    """查询各节点所有 GPU 的分配模式（抢占式 SSH / 排队式任务）、排空状态与当前负载。"""
+    _require_master()
+    items = aggregate_inventories(db, enabled_only=False)
+    queued_jobs = db.query(BatchJobModel).filter(BatchJobModel.status == "queued").all()
+    result = []
+    for item in items:
+        node = item["node"]
+        nid = node["id"]
+        inv = item.get("inventory") or {}
+        modes = get_node_gpu_modes(db, nid)
+        ssh_busy = runtime_ssh_gpu_ids(inv)
+        batch_busy_runtime = runtime_batch_gpu_ids(inv)
+        active_batch = active_batch_jobs_by_gpu(db, nid)
+
+        ssh_users_by_gpu: dict[int, set[str]] = {}
+        for row in inv.get("containers", []):
+            if row.get("kind") == "batch_job":
+                continue
+            if row.get("status") not in {"running", "merging"} and not str(row.get("name") or "").endswith("-merge-old"):
+                continue
+            uname = row.get("username") or row.get("name") or "unknown"
+            for gid in parse_gpu_id_list(row.get("gpu_ids")):
+                ssh_users_by_gpu.setdefault(gid, set()).add(uname)
+
+        gpus_payload = []
+        for g in inv.get("gpus", []):
+            gid = int(g["index"])
+            mode = modes.get(gid, GPU_MODE_PREEMPTIVE_SSH)
+            has_ssh = gid in ssh_busy
+            job = active_batch.get(gid)
+            has_batch = job is not None or gid in batch_busy_runtime
+            draining, drain_reason = compute_drain_state(mode, has_ssh, has_batch)
+            gpus_payload.append({
+                "index": gid,
+                "name": g.get("name", f"GPU {gid}"),
+                "memory_used_mb": g.get("memory_used_mb"),
+                "memory_total_mb": g.get("memory_total_mb"),
+                "memory_percent": g.get("memory_percent"),
+                "utilization": g.get("utilization"),
+                "temperature": g.get("temperature"),
+                "mode": mode,
+                "draining": draining,
+                "drain_reason": drain_reason,
+                "ssh_occupants": sorted(ssh_users_by_gpu.get(gid, set())),
+                "active_batch_job": {
+                    "id": job.id,
+                    "job_uid": job.job_uid,
+                    "name": job.name,
+                    "username": job.username,
+                    "status": job.status,
+                } if job else None,
+            })
+
+        queued_for_node = sum(1 for j in queued_jobs if j.placement_mode == "auto" or j.requested_node_id == nid)
+        result.append({
+            "node": node,
+            "online": bool(item["online"]),
+            "error": item.get("error"),
+            "queued_batch_gpu_count": sum(1 for g in gpus_payload if g["mode"] == GPU_MODE_QUEUED_BATCH),
+            "queued_jobs_count": queued_for_node,
+            "gpus": gpus_payload,
+        })
+    return result
+
+
+@router.put("/nodes/{node_id}/gpus/{gpu_index}/mode")
+def update_gpu_mode(
+    node_id: str,
+    gpu_index: int,
+    req: GpuModeUpdateRequest,
+    admin=Depends(get_current_admin),
+    db=Depends(get_db),
+):
+    """切换单张 GPU 的分配模式（支持平滑排空 Drain 与远端 Worker 同步）。"""
+    _require_master()
+    if gpu_index < 0:
+        raise HTTPException(status_code=400, detail="GPU 索引必须是非负整数")
+    node = db.query(ComputeNodeModel).filter(ComputeNodeModel.id == node_id).first()
+    if not node:
+        raise HTTPException(status_code=404, detail="节点不存在")
+    try:
+        inv = inventory_for_node(db, node)
+    except (RemoteAgentError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"无法连接节点获取 GPU 列表: {exc}") from exc
+    try:
+        return set_node_gpu_mode(db, node, gpu_index, req.mode, admin_id=admin.id, inventory=inv)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RemoteAgentError as exc:
+        raise HTTPException(status_code=502, detail=f"同步远端节点 GPU 模式失败: {exc}") from exc
+
+
+@router.get("/batch-jobs")
+def admin_list_batch_jobs(
+    status: Optional[str] = None,
+    node_id: Optional[str] = None,
+    username: Optional[str] = None,
+    admin=Depends(get_current_admin),
+    db=Depends(get_db),
+):
+    _require_master()
+    query = db.query(BatchJobModel)
+    if status:
+        query = query.filter(BatchJobModel.status == status)
+    if node_id:
+        query = query.filter(
+            (BatchJobModel.assigned_node_id == node_id) | (BatchJobModel.requested_node_id == node_id)
+        )
+    if username:
+        query = query.filter(BatchJobModel.username == username.strip().lower())
+    rows = query.order_by(BatchJobModel.created_at.desc(), BatchJobModel.id.desc()).limit(300).all()
+    qmap = queue_positions_map(db)
+    return [serialize_batch_job(row, queue_positions=qmap) for row in rows]
+
+
+@router.post("/batch-jobs/{job_id}/cancel")
+def admin_cancel_batch_job(job_id: int, admin=Depends(get_current_admin), db=Depends(get_db)):
+    _require_master()
+    job = db.query(BatchJobModel).filter(BatchJobModel.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="排队任务不存在")
+    was_running = job.status in ("starting", "running", "finalizing")
+    request_cancel_batch_job(db, job, "admin")
+    if was_running:
+        try:
+            tick_batch_jobs(db)
+            db.refresh(job)
+        except Exception:
+            pass
+    return serialize_batch_job(job, queue_positions=queue_positions_map(db))
 
 
 @router.post("/users", response_model=dict)
@@ -194,6 +372,7 @@ def list_users(admin=Depends(get_current_admin), db=Depends(get_db)):
             "role": u.role,
             "created_at": u.created_at,
             "max_gpus_per_user": u.max_gpus_per_user,
+            "max_memory_gb": getattr(u, "max_memory_gb", None),
             "reputation_score": u.reputation_score,
             "disk_quota_bytes": quota.quota_bytes,
             "disk_usage_bytes": quota.usage_bytes,
@@ -306,6 +485,19 @@ def update_user_gpu_quota(user_id: int, req: object = Body(default=None), admin=
     return {"id": user.id, "max_gpus_per_user": user.max_gpus_per_user}
 
 
+@router.put("/users/{user_id}/memory-quota")
+def update_user_memory_quota(user_id: int, req: object = Body(default=None), admin=Depends(get_current_admin), db=Depends(get_db)):
+    if not isinstance(req, dict) or set(req) != {"max_memory_gb"}:
+        raise HTTPException(status_code=400, detail="请指定 max_memory_gb")
+    limit = req["max_memory_gb"]
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= MAX_CONTAINER_MEMORY_GB):
+        raise HTTPException(status_code=400, detail=f"内存上限必须为 1~{MAX_CONTAINER_MEMORY_GB} GB 的整数，或设为 null 沿用全局策略")
+    user = _find_quota_user(user_id, db)
+    user.max_memory_gb = limit
+    db.commit()
+    return {"id": user.id, "max_memory_gb": user.max_memory_gb}
+
+
 @router.get("/users/pending", response_model=list)
 def list_pending_users(admin=Depends(get_current_admin), db=Depends(get_db)):
     users = db.query(UserModel).filter(UserModel.role == "user", UserModel.approved == 0).all()
@@ -365,6 +557,20 @@ def delete_user(user_id: int, admin=Depends(get_current_admin), db=Depends(get_d
         db.query(LeaseRecordModel).filter(LeaseRecordModel.container_id == c.id).delete(synchronize_session=False)
         db.delete(c)
 
+    active_batch_jobs = db.query(BatchJobModel).filter(
+        BatchJobModel.user_id == user_id,
+        BatchJobModel.status.in_(["starting", "running", "finalizing"]),
+    ).count()
+    if active_batch_jobs:
+        raise HTTPException(status_code=409, detail="用户仍有运行中的排队任务，请先取消后再删除用户")
+    queued_batch_jobs = db.query(BatchJobModel).filter(
+        BatchJobModel.user_id == user_id,
+        BatchJobModel.status == "queued",
+    ).all()
+    for job in queued_batch_jobs:
+        request_cancel_batch_job(db, job, "admin")
+    db.query(BatchJobModel).filter(BatchJobModel.user_id == user_id).delete(synchronize_session=False)
+
     from app.database_models import ReputationEventModel
     db.query(ReputationEventModel).filter(ReputationEventModel.user_id == user_id).delete(synchronize_session=False)
     db.query(UserNotificationModel).filter(UserNotificationModel.user_id == user_id).delete(synchronize_session=False)
@@ -417,6 +623,7 @@ def list_all_containers(admin=Depends(get_current_admin), db=Depends(get_db)):
             "name": r.name,
             "container_id": r.container_id,
             "gpu_ids": r.gpu_ids or "",
+            "mem_limit_gb": getattr(r, "mem_limit_gb", None),
             "ssh_port": r.ssh_port,
             "extra_ports": ep,
             "status": r.status,
@@ -474,6 +681,7 @@ def reputation_events(user_id: int, admin=Depends(get_current_admin), db=Depends
 
 
 class SettingsUpdate(BaseModel):
+    max_containers: StrictInt = 8
     cpu_mem_gb: int
     gpu_mem_gb_per_gpu: int
     max_gpu_sharing_users: int
@@ -493,6 +701,14 @@ class SettingsUpdate(BaseModel):
     reputation_tier1_max_days: StrictInt = 5
     reputation_tier2_threshold: StrictInt = 10
     reputation_tier2_max_days: StrictInt = 3
+    reputation_tier3_threshold: StrictInt = 20
+    reputation_tier3_max_days: StrictInt = 1
+    batch_default_timeout_hours: StrictInt = DEFAULT_BATCH_TIMEOUT_HOURS
+    batch_max_timeout_hours: StrictInt = DEFAULT_BATCH_MAX_TIMEOUT_HOURS
+    batch_max_queued_jobs_per_user: StrictInt = DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER
+    batch_max_running_jobs_per_user: StrictInt = DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER
+    batch_mem_gb_per_gpu: StrictInt = DEFAULT_BATCH_MEM_GB_PER_GPU
+    batch_allowed_images: str = DEFAULT_BATCH_ALLOWED_IMAGES
 
 
 def _model_values(model: BaseModel) -> dict:
@@ -509,7 +725,7 @@ def update_settings(req: SettingsUpdate, admin=Depends(get_current_admin), db=De
     try:
         stored = asdict(load_settings(db))
         for key in list(updates):
-            if key.startswith("reputation_") and key not in supplied:
+            if (key.startswith("reputation_") or key.startswith("batch_") or key == "max_containers") and key not in supplied:
                 updates[key] = stored[key]
         values = SettingsValues(**updates)
         return save_settings(db, values)

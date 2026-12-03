@@ -60,11 +60,27 @@ def init_db():
     _migrate_disk_quota()
     _add_missing_columns(engine, "users", {"disk_notification_band": "INTEGER NOT NULL DEFAULT 0"})
     _migrate_gpu_quota()
+    _migrate_memory_quota()
     _migrate_container_stop_reason()
     _migrate_compute_nodes()
     _migrate_container_merge()
     _migrate_passkeys()
     _migrate_reputation()
+    _migrate_gpu_modes_and_batch_jobs()
+
+
+def _migrate_gpu_modes_and_batch_jobs(bind=None):
+    from app.database_models import BatchJobModel, GpuModeModel
+
+    bind = bind or engine
+    if bind.dialect.name == "postgresql" and inspect(bind).has_table("system_settings"):
+        with bind.begin() as conn:
+            conn.execute(text("ALTER TABLE system_settings ALTER COLUMN value TYPE TEXT"))
+    GpuModeModel.__table__.create(bind, checkfirst=True)
+    BatchJobModel.__table__.create(bind, checkfirst=True)
+    _add_missing_columns(bind, "user_notifications", {"batch_job_id": "INTEGER"})
+    for index in BatchJobModel.__table__.indexes:
+        index.create(bind, checkfirst=True)
 
 
 def _migrate_reputation(bind=None):
@@ -172,6 +188,13 @@ def _migrate_gpu_quota(bind=None):
     if inspect(bind).has_table("users"):
         with bind.begin() as conn:
             conn.execute(text("UPDATE users SET max_gpus_per_user = :limit WHERE max_gpus_per_user IS NULL"), {"limit": MAX_GPUS_PER_USER})
+
+
+def _migrate_memory_quota(bind=None):
+    if bind is None:
+        bind = engine
+    _add_missing_columns(bind, "users", {"max_memory_gb": "INTEGER"})
+    _add_missing_columns(bind, "containers", {"mem_limit_gb": "INTEGER"})
 
 
 def _migrate_container_stop_reason(bind=None):

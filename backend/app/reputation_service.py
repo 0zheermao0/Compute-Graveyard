@@ -67,11 +67,24 @@ def record_configured_event(db, user_id, key, kind, container_id=None):
 def gpu_max_lease_days(db, user):
     settings = load_settings(db)
     score = db.query(UserModel.reputation_score).filter(UserModel.id == user.id).scalar() or 0
+    if score > settings.reputation_tier3_threshold:
+        return settings.reputation_tier3_max_days
     if score > settings.reputation_tier2_threshold:
         return settings.reputation_tier2_max_days
     if score > settings.reputation_tier1_threshold:
         return settings.reputation_tier1_max_days
     return MAX_LEASE_DAYS
+
+
+def gpu_restricted(db, user):
+    settings = load_settings(db)
+    score = db.query(UserModel.reputation_score).filter(UserModel.id == user.id).scalar() or 0
+    return score > settings.reputation_tier3_threshold
+
+
+def enforce_gpu_action(db, user, action):
+    if gpu_restricted(db, user):
+        raise HTTPException(status_code=400, detail=f"当前不支持{action}")
 
 
 def enforce_lease(db, user, days, *, gpu=True, expires_at=None):

@@ -35,17 +35,34 @@ interface TwinGPUData {
   occupants: { name: string; contact: string; uptime: string }[];
   isOccupied: boolean;
   isUnknownOccupancy: boolean;
+  externalContainerNames: string[];
+  mode: "preemptive_ssh" | "queued_batch";
+  draining: boolean;
+  drainReason: string | null;
+  activeBatchJob: { id?: number | null; uid?: string | null; name: string; username: string } | null;
+  queuedBatchCount: number;
   temp: number;
   memoryPercent: number;
 }
 
-function buildTwinData(gpus: GPUInfo[], occupancies: Occupancy[], gpuSharing: GpuSharingStatus[]): TwinGPUData[] {
+export function buildTwinData(gpus: GPUInfo[], occupancies: Occupancy[], gpuSharing: GpuSharingStatus[]): TwinGPUData[] {
   return gpus.map((gpu) => {
     const known = occupancies.filter((o) => o.gpu_index === gpu.index);
     const sharing = gpuSharing.find((row) => row.gpu_index === gpu.index);
-    const isUnknownOccupancy = Boolean(sharing && (sharing.unknown_occupant_count !== undefined
-      ? sharing.unknown_occupant_count > 0
-      : sharing.occupant_count > known.length || (!known.length && sharing.external_occupied)));
+    const mode: "preemptive_ssh" | "queued_batch" = sharing?.mode === "queued_batch" ? "queued_batch" : "preemptive_ssh";
+    const activeBatchJob = sharing?.active_batch_job_name
+      ? {
+          id: sharing.active_batch_job_id ?? null,
+          uid: sharing.active_batch_job_uid ?? null,
+          name: sharing.active_batch_job_name,
+          username: sharing.active_batch_username || "未知用户",
+        }
+      : null;
+    // 占用状态独立于占用者详情。重启后详情尚未恢复时，不能将已占用的卡显示为空闲。
+    const runtimeOccupied = Boolean(sharing && (sharing.occupant_count > 0
+      || (sharing.unknown_occupant_count ?? 0) > 0 || sharing.external_occupied || activeBatchJob));
+    const isUnknownOccupancy = Boolean(!activeBatchJob && ((sharing?.unknown_occupant_count ?? 0) > 0
+      || (!known.length && runtimeOccupied)));
     const occupants = known.map((occ) => ({
       name: occ.real_name || occ.display_name || occ.username,
       contact: occ.contact_value ? `(${occ.contact_type === "wechat" ? "微信" : "手机"}: ${occ.contact_value})` : "",
@@ -59,8 +76,14 @@ function buildTwinData(gpus: GPUInfo[], occupancies: Occupancy[], gpuSharing: Gp
       utilization: Math.min(100, util),
       power,
       occupants,
-      isOccupied: Boolean(known.length || isUnknownOccupancy),
+      isOccupied: Boolean(known.length || runtimeOccupied),
       isUnknownOccupancy,
+      externalContainerNames: sharing?.external_container_names ?? [],
+      mode,
+      draining: Boolean(sharing?.draining),
+      drainReason: sharing?.drain_reason ?? null,
+      activeBatchJob,
+      queuedBatchCount: sharing?.queued_batch_count ?? 0,
       temp: gpu.temperature ?? 0,
       memoryPercent: gpu.memory_percent ?? 0,
     };
@@ -178,7 +201,19 @@ const InfoCard = ({ data }: { data: TwinGPUData }) => {
   const isActive = data.isOccupied;
   const isCritical = data.temp > 80;
   const statusClass = isCritical ? "critical" : isActive ? "active" : "idle";
-  const statusText = isCritical ? "高温" : data.isUnknownOccupancy ? "占用者未知" : isActive ? "占用" : "空闲";
+  const statusText = isCritical
+    ? "高温"
+    : data.activeBatchJob
+      ? "排队任务运行中"
+      : data.externalContainerNames.length
+        ? "系统外占用"
+        : data.isUnknownOccupancy
+          ? "占用者未知"
+          : isActive
+            ? "占用"
+            : data.mode === "queued_batch"
+              ? "队列空闲"
+              : "空闲";
 
   return (
     <div className="twin-card glass-card">
@@ -186,10 +221,31 @@ const InfoCard = ({ data }: { data: TwinGPUData }) => {
       <div className="twin-card-header">
         <div>
           <div className="twin-card-model">{data.model}</div>
-          <div className="twin-card-id">GPU-{data.id}</div>
+          <div className="twin-card-id">
+            GPU-{data.id}
+            <span className={`twin-mode-pill ${data.mode === "queued_batch" ? "mode-batch" : "mode-ssh"}`}>
+              {data.mode === "queued_batch" ? "排队任务" : "抢占 SSH"}
+            </span>
+            {data.draining && (
+              <span
+                className="twin-mode-pill mode-draining"
+                title={data.drainReason === "waiting_ssh_exit" ? "等待现有 SSH 容器结束后进入排队任务模式" : "等待当前排队任务结束后恢复 SSH 模式"}
+              >
+                排空中
+              </span>
+            )}
+          </div>
         </div>
         <div className={`twin-card-badge ${statusClass}`}>{statusText}</div>
       </div>
+      {data.activeBatchJob && (
+        <div className="twin-card-row">
+          <span><Activity size={12} /> 排队任务</span>
+          <span style={{ maxWidth: "none", whiteSpace: "normal", overflowWrap: "anywhere", textAlign: "right" }}>
+            {data.activeBatchJob.name} <small style={{ opacity: 0.7 }}>({data.activeBatchJob.username})</small>
+          </span>
+        </div>
+      )}
       {data.occupants.map((occupant, index) => (
         <div key={index}>
           <div className="twin-card-row">
@@ -204,10 +260,12 @@ const InfoCard = ({ data }: { data: TwinGPUData }) => {
           </div>
         </div>
       ))}
-      {(data.isUnknownOccupancy || !data.occupants.length) && (
+      {!data.activeBatchJob && (data.isUnknownOccupancy || !data.occupants.length) && (
         <div className="twin-card-row">
           <span><User size={12} /> 用户</span>
-          <span>{data.isUnknownOccupancy ? "占用者信息不可用" : "空闲"}</span>
+          <span>{data.externalContainerNames.length
+            ? `未纳管容器：${data.externalContainerNames.join("、")}`
+            : data.isUnknownOccupancy ? "占用者信息不可用" : data.mode === "queued_batch" ? (data.queuedBatchCount > 0 ? `排队等待 ${data.queuedBatchCount} 个任务` : "队列空闲") : "空闲"}</span>
         </div>
       )}
       <div className="twin-card-bar-wrap">

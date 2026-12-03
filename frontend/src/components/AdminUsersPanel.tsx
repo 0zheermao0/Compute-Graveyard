@@ -27,8 +27,11 @@ export interface AdminUsersPanelProps {
   setQuotaDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
   gpuQuotaDrafts: Drafts;
   setGpuQuotaDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
+  memoryQuotaDrafts: Drafts;
+  setMemoryQuotaDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
   quotaSaving: number | null;
   gpuQuotaSaving: number | null;
+  memoryQuotaSaving: number | null;
   reputationDrafts: Drafts;
   setReputationDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
   reputationSaving: number | null;
@@ -39,6 +42,7 @@ export interface AdminUsersPanelProps {
   onDeleteUser: (id: number, username: string) => void;
   onSaveQuota: (id: number) => Promise<void>;
   onSaveGpuQuota: (id: number) => Promise<void>;
+  onSaveMemoryQuota: (id: number, reset?: boolean) => Promise<void>;
   onRefreshQuota: (id: number) => Promise<void>;
   usersLoading: boolean;
   usersError: string;
@@ -158,8 +162,11 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
     setQuotaDrafts,
     gpuQuotaDrafts,
     setGpuQuotaDrafts,
+    memoryQuotaDrafts,
+    setMemoryQuotaDrafts,
     quotaSaving,
     gpuQuotaSaving,
+    memoryQuotaSaving,
     reputationDrafts,
     setReputationDrafts,
     reputationSaving,
@@ -170,6 +177,7 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
     onDeleteUser,
     onSaveQuota,
     onSaveGpuQuota,
+    onSaveMemoryQuota,
     onRefreshQuota,
     usersLoading,
     usersError,
@@ -198,6 +206,7 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
     localQuotaBusy ||
     quotaSaving !== null ||
     gpuQuotaSaving !== null ||
+    memoryQuotaSaving !== null ||
     reputationSaving !== null ||
     eventBusy !== null ||
     quotaRefreshing !== null;
@@ -470,6 +479,7 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                   : 0;
               const diskId = `${id}-disk-${user.id}`;
               const gpuId = `${id}-gpu-${user.id}`;
+              const memId = `${id}-memory-${user.id}`;
               return (
                 <details className="admin-user-card" key={user.id}>
                   <summary className="admin-user-summary">
@@ -525,6 +535,14 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                       </span>
                       <span>
                         GPU 上限 <b>{user.max_gpus_per_user} 块</b>
+                      </span>
+                      <span>
+                        内存上限{" "}
+                        <b>
+                          {user.max_memory_gb != null
+                            ? `${user.max_memory_gb} GB`
+                            : "跟随全局"}
+                        </b>
                       </span>
                       <span>信誉分 <b>{user.reputation_score ?? 0}</b></span>
                     </div>
@@ -669,6 +687,71 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                             ? "保存中…"
                             : "保存 GPU 配额"}
                         </button>
+                      </div>
+                    </section>
+                    <section
+                      className="admin-user-quota"
+                      aria-labelledby={`${memId}-heading`}
+                    >
+                      <h3 id={`${memId}-heading`}>容器内存上限</h3>
+                      <p className="admin-user-note">
+                        控制该用户单个交互式容器可申请的最大内存（1–1024 GB）；留空则沿用全局策略。
+                      </p>
+                      <label className="admin-users-field" htmlFor={memId}>
+                        单容器内存上限（GB，留空跟随全局）
+                        <input
+                          id={memId}
+                          type="number"
+                          min="1"
+                          max="1024"
+                          step="1"
+                          placeholder="跟随全局策略"
+                          value={
+                            memoryQuotaDrafts[user.id] ??
+                            (user.max_memory_gb != null
+                              ? String(user.max_memory_gb)
+                              : "")
+                          }
+                          disabled={quotaBusy}
+                          onChange={(e) =>
+                            setMemoryQuotaDrafts((current) => ({
+                              ...current,
+                              [user.id]: e.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                      <div className="admin-user-actions">
+                        <button
+                          type="button"
+                          className="admin-users-button"
+                          disabled={quotaBusy}
+                          onClick={() =>
+                            void runQuota(
+                              (userId) => onSaveMemoryQuota(userId),
+                              user.id,
+                            )
+                          }
+                        >
+                          {memoryQuotaSaving === user.id
+                            ? "保存中…"
+                            : "保存内存上限"}
+                        </button>
+                        {user.max_memory_gb != null && (
+                          <button
+                            type="button"
+                            className="admin-users-button"
+                            disabled={quotaBusy}
+                            onClick={() =>
+                              void runQuota(
+                                (userId) => onSaveMemoryQuota(userId, true),
+                                user.id,
+                              )
+                            }
+                          >
+                            恢复跟随全局
+                          </button>
+                        )}
                       </div>
                     </section>
                     <section className="admin-user-quota" aria-labelledby={`${id}-reputation-${user.id}-heading`}>

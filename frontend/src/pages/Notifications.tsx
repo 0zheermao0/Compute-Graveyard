@@ -3,8 +3,26 @@ import { useNavigate } from "react-router-dom";
 import { fetcher } from "../api/client";
 import "./MyContainers.css";
 import "./Admin.css";
+import "./Notifications.css";
 
-type NotificationType = "share_approval_request" | "remote_share_approval_request" | "lease_renew_reminder_1d" | "share_waiting_for_others" | "disk_usage_90" | "disk_usage_100" | "disk_quota_stopped" | "disk_quota_destroyed" | "gpu_idle_warning" | "gpu_idle_reclaimed" | "gpu_idle_shrink_warning" | "gpu_idle_shrunk";
+type NotificationType =
+  | "share_approval_request"
+  | "remote_share_approval_request"
+  | "lease_renew_reminder_1d"
+  | "share_waiting_for_others"
+  | "disk_usage_90"
+  | "disk_usage_100"
+  | "disk_quota_stopped"
+  | "disk_quota_destroyed"
+  | "gpu_idle_warning"
+  | "gpu_idle_reclaimed"
+  | "gpu_idle_shrink_warning"
+  | "gpu_idle_shrunk"
+  | "batch_job_succeeded"
+  | "batch_job_failed"
+  | "batch_job_timed_out"
+  | "batch_job_cancelled"
+  | "gpu_mode_share_rejected";
 
 interface NotificationItem {
   id: string;
@@ -14,6 +32,7 @@ interface NotificationItem {
   created_at: string;
   container_id?: number | null;
   container_name?: string | null;
+  batch_job_id?: number | null;
   gpu_ids?: string | null;
   read_at?: string | null;
 }
@@ -29,6 +48,8 @@ export default function Notifications() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
+  const hasUnreadEvents = items.some((item) => item.id.startsWith("event-") && !item.read_at);
 
   const load = async () => {
     try {
@@ -57,6 +78,8 @@ export default function Notifications() {
        if (item.type === "gpu_idle_shrunk") return { ...item, category: "自动缩卡", priority: 2 };
        if (item.type === "gpu_idle_warning") return { ...item, category: "回收预警", priority: 2 };
        if (item.type === "gpu_idle_reclaimed") return { ...item, category: "回收", priority: 2 };
+       if (item.type.startsWith("batch_job_")) return { ...item, category: "排队任务", priority: 2 };
+       if (item.type === "gpu_mode_share_rejected") return { ...item, category: "显卡模式", priority: 2 };
        return { ...item, category: "进度", priority: 3 };
     }).sort((a, b) => {
       if (a.priority !== b.priority) return a.priority - b.priority;
@@ -107,11 +130,26 @@ export default function Notifications() {
     setBusyId(item.id);
     try {
       await fetcher(`/containers/notifications/${item.id.slice(6)}/read`, { method: "POST" });
+      window.dispatchEvent(new Event("notifications-updated"));
       await load();
     } catch (e) {
       alert(e instanceof Error ? e.message : "操作失败");
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const markAllRead = async () => {
+    if (markingAll || busyId !== null || !hasUnreadEvents) return;
+    setMarkingAll(true);
+    try {
+      await fetcher("/containers/notifications/read-all", { method: "POST" });
+      window.dispatchEvent(new Event("notifications-updated"));
+      await load();
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "标记已读失败，请重试");
+    } finally {
+      setMarkingAll(false);
     }
   };
 
@@ -128,7 +166,20 @@ export default function Notifications() {
         <p className="empty">暂无通知</p>
       ) : (
         <section className="admin-section">
-          <h2>通知列表</h2>
+          <div className="notifications-toolbar">
+            <h2>通知列表</h2>
+            <button
+              type="button"
+              className="btn btn-frosted btn-sm"
+              disabled={markingAll || busyId !== null || !hasUnreadEvents}
+              onClick={markAllRead}
+              title="将所有事件通知标为已读，待审批申请和实时续租、进度提醒不受影响"
+              aria-busy={markingAll}
+            >
+              {markingAll ? "标记中..." : "全部标为已读"}
+            </button>
+          </div>
+          <p className="notifications-read-hint">标记已读不影响待审批申请和实时续租、进度提醒。</p>
           <div className="admin-table-wrap">
             <table className="admin-table notifications-table">
             <thead>
@@ -150,13 +201,13 @@ export default function Notifications() {
                   <td>
                     {n.type === "share_approval_request" || n.type === "remote_share_approval_request" ? (
                       <>
-                        <button className="btn btn-primary btn-sm" disabled={busyId === n.id} onClick={() => handleApprove(n)}>
+                        <button className="btn btn-primary btn-sm" disabled={markingAll || busyId === n.id} onClick={() => handleApprove(n)}>
                           {busyId === n.id ? "处理中..." : "同意"}
                         </button>
                         <button
                           className="btn btn-frosted btn-sm"
                           style={{ marginLeft: "0.5rem" }}
-                          disabled={busyId === n.id}
+                          disabled={markingAll || busyId === n.id}
                           onClick={() => handleReject(n)}
                         >
                           拒绝
@@ -164,9 +215,17 @@ export default function Notifications() {
                       </>
                     ) : n.id.startsWith("event-") ? (
                       <>
+                        {n.type.startsWith("batch_job_") && (
+                          <button
+                            className="btn btn-frosted btn-sm"
+                            onClick={() => navigate(n.batch_job_id ? `/jobs?job=${n.batch_job_id}` : "/jobs")}
+                          >
+                            查看任务
+                          </button>
+                        )}
                         {n.type.startsWith("disk_usage_") && <button className="btn btn-frosted btn-sm" onClick={() => navigate("/workspace")}>查看工作区</button>}
-                        {!n.type.startsWith("disk_usage_") && <button className="btn btn-frosted btn-sm" onClick={() => navigate("/my")}>前往我的容器</button>}
-                        {!n.read_at && <button className="btn btn-frosted btn-sm" style={{ marginLeft: "0.5rem" }} disabled={busyId === n.id} onClick={() => markRead(n)}>标为已读</button>}
+                        {!n.type.startsWith("disk_usage_") && !n.type.startsWith("batch_job_") && <button className="btn btn-frosted btn-sm" onClick={() => navigate("/my")}>前往我的容器</button>}
+                        {!n.read_at && <button className="btn btn-frosted btn-sm" style={{ marginLeft: "0.5rem" }} disabled={markingAll || busyId === n.id} onClick={() => markRead(n)}>标为已读</button>}
                       </>
                     ) : (
                       <button className="btn btn-frosted btn-sm" onClick={() => navigate("/my")}>前往我的容器</button>

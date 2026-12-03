@@ -2,7 +2,7 @@
 from datetime import datetime
 import secrets
 
-from sqlalchemy import BigInteger, Column, Integer, String, DateTime, Boolean, Text, ForeignKey, UniqueConstraint, text
+from sqlalchemy import BigInteger, Column, Index, Integer, String, DateTime, Boolean, Text, ForeignKey, UniqueConstraint, text
 from sqlalchemy.orm import relationship, synonym
 
 from app.config import DEFAULT_DISK_QUOTA_BYTES, MAX_GPUS_PER_USER, NODE_ID
@@ -25,6 +25,7 @@ class UserModel(Base):
     created_at = Column(DateTime, default=datetime.now)
     reputation_score = Column(Integer, nullable=False, default=0, server_default=text("0"))
     max_gpus_per_user = Column(Integer, nullable=False, default=MAX_GPUS_PER_USER, server_default=text(str(MAX_GPUS_PER_USER)))
+    max_memory_gb = Column(Integer, nullable=True, default=None)
     disk_quota_bytes = Column(BigInteger, nullable=False, default=DEFAULT_DISK_QUOTA_BYTES, server_default=text(str(DEFAULT_DISK_QUOTA_BYTES)))
     disk_usage_bytes = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
     disk_usage_checked_at = Column(DateTime, nullable=True)
@@ -100,6 +101,7 @@ class UserNotificationModel(Base):
     message = Column(Text, nullable=False)
     container_id = Column(Integer, nullable=True)
     container_name = Column(String(128), nullable=True)
+    batch_job_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.now)
     read_at = Column(DateTime, nullable=True)
 
@@ -131,6 +133,7 @@ class ContainerModel(Base):
     access_host = Column(String(255), nullable=True)
     service_scheme = Column(String(8), nullable=False, default="http", server_default=text("'http'"))
     gpu_ids = Column(String(32), default="")  # 如 "0,1"，空表示纯 CPU
+    mem_limit_gb = Column(Integer, nullable=True, default=None)  # 容器内存上限（GB）
     ssh_port = Column(Integer, nullable=False)
     extra_ports = Column(String(256), nullable=True)  # JSON: {"8888":30123,"6006":30124,"8080":30125}
     ssh_password = Column(String(64), nullable=True)  # 随机生成，仅容器拥有者可见
@@ -215,5 +218,65 @@ class SystemSettings(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     key = Column(String(64), unique=True, nullable=False, index=True)
-    value = Column(String(256), nullable=False)
+    value = Column(Text, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class GpuModeModel(Base):
+    __tablename__ = "gpu_modes"
+    __table_args__ = (UniqueConstraint("node_id", "gpu_index", name="uq_gpu_modes_node_gpu"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    node_id = Column(String(64), nullable=False, index=True)
+    gpu_index = Column(Integer, nullable=False)
+    mode = Column(String(32), nullable=False, default="preemptive_ssh", server_default=text("'preemptive_ssh'"))
+    updated_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+
+
+class BatchJobModel(Base):
+    __tablename__ = "batch_jobs"
+    __table_args__ = (
+        Index("ix_batch_jobs_queue_order", "status", "created_at", "id"),
+        Index("ix_batch_jobs_user_status", "user_id", "status"),
+        Index("ix_batch_jobs_node_status", "assigned_node_id", "status"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    job_uid = Column(String(32), unique=True, nullable=False, index=True)
+    name = Column(String(128), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    username = Column(String(64), nullable=False)
+    placement_mode = Column(String(16), nullable=False, default="auto", server_default=text("'auto'"))
+    requested_node_id = Column(String(64), nullable=True)
+    assigned_node_id = Column(String(64), nullable=True, index=True)
+    assigned_node_name = Column(String(128), nullable=True)
+    gpu_count = Column(Integer, nullable=False, default=1)
+    assigned_gpu_ids = Column(String(64), nullable=False, default="", server_default=text("''"))
+    mem_limit_gb = Column(Integer, nullable=False, default=32)
+    image = Column(String(256), nullable=False)
+    conda_env = Column(String(128), nullable=True)
+    setup_commands = Column(Text, nullable=True)
+    script_mode = Column(String(16), nullable=False, default="inline")  # inline | workspace_path
+    script_path = Column(String(512), nullable=True)
+    inline_script = Column(Text, nullable=True)
+    working_dir = Column(String(512), nullable=False, default="", server_default=text("''"))
+    env_vars_json = Column(Text, nullable=False, default="{}", server_default=text("'{}'"))
+    output_dir = Column(String(512), nullable=False)
+    extract_paths_json = Column(Text, nullable=False, default="[]", server_default=text("'[]'"))
+    timeout_seconds = Column(Integer, nullable=False, default=86400)
+    status = Column(String(24), nullable=False, default="queued", server_default=text("'queued'"), index=True)
+    container_id = Column(String(64), nullable=True, index=True)
+    container_name = Column(String(128), nullable=True)
+    container_cleaned = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    exit_code = Column(Integer, nullable=True)
+    oom_killed = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    error_message = Column(Text, nullable=True)
+    result_summary_json = Column(Text, nullable=True)
+    retry_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    created_at = Column(DateTime, nullable=False, default=datetime.now, index=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    cancel_requested_at = Column(DateTime, nullable=True)
+    cancelled_by = Column(String(64), nullable=True)
+

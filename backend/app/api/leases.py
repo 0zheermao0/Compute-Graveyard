@@ -8,7 +8,7 @@ from app.database import get_db
 from app.database_models import ContainerModel, LeaseRecordModel
 from app.models import LeaseRenewRequest
 from app.config import MAX_LEASE_DAYS
-from app.reputation_service import enforce_lease
+from app.reputation_service import enforce_lease, enforce_gpu_action
 
 router = APIRouter()
 
@@ -25,6 +25,9 @@ def renew_lease(container_id: int, req: LeaseRenewRequest, user=Depends(get_curr
         raise HTTPException(status_code=403, detail="只能续租自己的容器")
     if c.status != "running":
         raise HTTPException(status_code=400, detail="仅运行中的容器可续租")
+
+    if c.gpu_ids:
+        enforce_gpu_action(db, user, "GPU 续租")
 
     now = datetime.now()
     if now >= c.expires_at:

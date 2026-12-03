@@ -6,6 +6,13 @@ from urllib.parse import urlsplit
 from app.config import NODE_ID, NODE_NAME, NODE_PUBLIC_HOST, NODE_ROLE, NODE_SERVICE_SCHEME
 from app.database_models import ComputeNodeModel, ContainerModel, UserModel
 from app.docker_service import allocate_ssh_port, create_container, get_gpu_info, get_system_load, list_managed_containers, remove_container, stop_container
+from app.gpu_mode_service import (
+    active_batch_jobs_by_gpu,
+    find_batch_mode_gpus,
+    get_node_gpu_modes,
+    runtime_batch_gpu_ids,
+    sync_worker_gpu_modes_if_drifted,
+)
 from app.remote_agent import RemoteAgentClient, RemoteAgentError
 
 
@@ -81,8 +88,21 @@ def verified_owners(db, node_id: str, runtime: list[dict]) -> list[dict]:
 
 def local_inventory(db) -> dict:
     managed = list_managed_containers()
+    # 仅用持久化的 Docker ID + 名称确认旧容器归属，不根据名称猜测用户名。
+    legacy = {row["container_id"]: row for row in managed if row.pop("legacy_unlabeled", False)}
+    if legacy:
+        records = db.query(ContainerModel, UserModel).join(UserModel, ContainerModel.user_id == UserModel.id).filter(
+            ContainerModel.node_id == NODE_ID,
+            ContainerModel.container_id.in_(legacy),
+            ContainerModel.status == "running",
+        ).all()
+        for container, user in records:
+            runtime = legacy[container.container_id]
+            if runtime.get("name") == container.name:
+                runtime["username"] = user.username
     gpus = get_gpu_info()
     containers = managed
+    gpu_modes = {str(k): v for k, v in get_node_gpu_modes(db, NODE_ID).items()}
     return {
         "node_id": NODE_ID,
         "node_name": NODE_NAME,
@@ -90,6 +110,7 @@ def local_inventory(db) -> dict:
         "service_scheme": NODE_SERVICE_SCHEME,
         "role": NODE_ROLE,
         "gpus": gpus,
+        "gpu_modes": gpu_modes,
         "system_load": get_system_load(),
         "containers": containers,
         "owners": verified_owners(db, NODE_ID, managed),
@@ -127,6 +148,7 @@ def inventory_for_node(db, node: ComputeNodeModel) -> dict:
         raise RemoteAgentError("节点 Agent inventory 响应缺少必要字段")
     node.last_seen_at = datetime.now()
     db.commit()
+    sync_worker_gpu_modes_if_drifted(db, node, inventory)
     return inventory
 
 
@@ -206,6 +228,11 @@ def _has_capacity(gpu_ids: list[int], users_per_gpu: dict[int, set[int]], applic
 
 def worker_share_snapshot(db, node_id: str, inventory: dict, gpu_ids: list[int]) -> list[dict]:
     want = set(gpu_ids)
+    batch_mode = find_batch_mode_gpus(db, node_id, want)
+    if batch_mode:
+        raise ValueError(f"GPU {','.join(map(str, batch_mode))} 当前为排队任务模式，不支持 SSH 容器共用")
+    if want & (runtime_batch_gpu_ids(inventory) | set(active_batch_jobs_by_gpu(db, node_id))):
+        raise ValueError("所选 GPU 正在运行排队任务，暂不可用于 SSH 共用")
     owners = inventory.get("owners")
     if not isinstance(owners, list):
         raise ValueError("Worker 未提供可验证的占用者信息")
@@ -268,6 +295,12 @@ def select_node(
             available_ids = {int(row["index"]) for row in inventory.get("gpus", [])}
             if not set(gpu_ids).issubset(available_ids):
                 raise ValueError("指定节点不包含所选 GPU")
+            batch_mode = find_batch_mode_gpus(db, node.id, gpu_ids)
+            if batch_mode:
+                raise ValueError(f"GPU {','.join(map(str, batch_mode))} 当前为排队式任务模式，不能用于交互式 SSH 容器申请")
+            active_batch = runtime_batch_gpu_ids(inventory) | set(active_batch_jobs_by_gpu(db, node.id))
+            if set(gpu_ids) & active_batch:
+                raise ValueError("所选 GPU 正在排空排队式任务，待任务结束后方可申请 SSH 容器")
             known = _known_runtime_ids(db, node.id, inventory)
             worker_share = allow_worker_share and node.id != NODE_ID and bool(set(gpu_ids) & _inventory_occupied_gpu_ids(inventory, known))
             if worker_share:
@@ -299,6 +332,10 @@ def select_node(
         else:
             available_ids = {int(row["index"]) for row in inventory.get("gpus", [])}
             if not set(gpu_ids).issubset(available_ids):
+                continue
+            if find_batch_mode_gpus(db, node.id, gpu_ids):
+                continue
+            if set(gpu_ids) & (runtime_batch_gpu_ids(inventory) | set(active_batch_jobs_by_gpu(db, node.id))):
                 continue
             known = _known_runtime_ids(db, node.id, inventory)
             if node.id != NODE_ID and set(gpu_ids) & _inventory_occupied_gpu_ids(inventory):

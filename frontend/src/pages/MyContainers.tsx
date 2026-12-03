@@ -54,6 +54,7 @@ interface Container {
   name: string;
   container_id: string | null;
   gpu_ids: string;
+  mem_limit_gb?: number | null;
   ssh_port: number;
   ssh_password?: string | null;
   extra_ports?: Record<string, number> | null;
@@ -106,6 +107,7 @@ export default function MyContainers() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [renewing, setRenewing] = useState<number | null>(null);
+  const [gpuRenewAllowed, setGpuRenewAllowed] = useState(false);
 
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
   const pushToast = (msg: string, type: ToastType = "info") => {
@@ -124,6 +126,8 @@ export default function MyContainers() {
     try {
       const data = await fetcher<Container[]>("/containers/my");
       setContainers(data);
+      const policy = await fetchApplicationPolicy();
+      setGpuRenewAllowed(policy.gpu_renew_allowed);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载失败");
@@ -135,7 +139,7 @@ export default function MyContainers() {
   useEffect(() => { load(); }, []);
 
   const canRenew = (c: Container) => {
-    if (c.status !== "running") return false;
+    if (c.status !== "running" || (c.gpu_ids.trim() && !gpuRenewAllowed)) return false;
     const delta = (new Date(c.expires_at).getTime() - Date.now()) / (1000 * 3600);
     return delta > 0 && delta <= 24;
   };
@@ -146,6 +150,7 @@ export default function MyContainers() {
       const policy = await fetchApplicationPolicy();
       const container = containers.find((item) => item.id === id);
       if (!container) throw new Error("容器不存在，请刷新后重试");
+      if (container.gpu_ids.trim() && !policy.gpu_renew_allowed) throw new Error("当前不支持 GPU 续租");
       const days = Math.min(3, container.gpu_ids.trim() ? policy.gpu_max_lease_days : policy.cpu_max_lease_days);
       await fetcher(`/leases/renew/${id}`, { method: "POST", body: JSON.stringify({ lease_days: days }) });
       await load();
@@ -222,7 +227,10 @@ export default function MyContainers() {
                       <small className="quota-stop-hint">请清理工作区后再申请</small>
                     )}
                   </td>
-                  <td>{c.gpu_ids ? `GPU ${c.gpu_ids}` : "纯 CPU"}</td>
+                  <td>
+                    {c.gpu_ids ? `GPU ${c.gpu_ids}` : "纯 CPU"}
+                    {c.mem_limit_gb != null ? ` · ${c.mem_limit_gb} GB` : ""}
+                  </td>
                   <td className="col-mono">{c.ssh_host || c.access_host ? `${c.ssh_host || c.access_host}:${c.ssh_port}` : "-"}</td>
                   <td className="col-ports">
                     {c.service_urls && Object.keys(c.service_urls).length > 0
