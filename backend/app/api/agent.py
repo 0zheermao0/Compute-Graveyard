@@ -11,7 +11,7 @@ from app.database import get_db
 from app.database_models import ComputeNodeModel, ContainerModel, ShareRequestModel
 from app.worker_share import create_request, expire_request, master_workspace, reject_unapproved_occupancy, require_current, validated_result, verified_runtime, view, worker_gpu_lock
 from app.node_service import active_owners
-from app.docker_service import allocate_service_ports, allocate_ssh_port, create_container, finalize_gpu_merge, get_docker_client, is_managed_container, list_managed_containers, merge_container_gpus, remove_container, rollback_gpu_merge, stop_container
+from app.docker_service import allocate_service_ports, allocate_ssh_port, create_container, finalize_gpu_merge, get_docker_client, is_managed_container, list_managed_containers, merge_container_gpus, remove_container, rollback_gpu_merge, start_container, stop_container
 from app.node_service import local_inventory
 from app.quota_service import worker_master_workspace_data_result, worker_master_workspace_usage_result
 
@@ -415,6 +415,19 @@ def create(req: AgentContainerCreate, db=Depends(get_db)):
         "public_host": NODE_PUBLIC_HOST,
         "service_scheme": NODE_SERVICE_SCHEME,
     }
+
+
+@router.post("/containers/{container_id}/start", dependencies=[Depends(require_agent_token)])
+def start(container_id: str):
+    with _create_lock:
+        _require_managed(container_id)
+        _require_not_merging(container_id)
+        res = start_container(container_id)
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="容器不存在")
+        if res.get("status") != "running":
+            raise HTTPException(status_code=500, detail=res.get("error") or "启动容器失败")
+        return {"status": "running", "container_id": container_id}
 
 
 @router.post("/containers/{container_id}/stop", dependencies=[Depends(require_agent_token)])

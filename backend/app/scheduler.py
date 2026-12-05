@@ -15,9 +15,14 @@ from app.container_lifecycle import merge_cleanup_pending, remove_container_reco
 from app.share_lifecycle import reject_shares_for_exit, synchronized_occupancy_exit
 from app.database import SessionLocal
 from app.database_models import ContainerModel, SystemSettings, UserModel, UserNotificationModel
-from app.docker_service import stop_container
-from app.node_service import get_node, inventory_for_node, stop_on_node
-from app.remote_agent import RemoteAgentError
+from app.docker_service import (
+    ensure_container_restart_policy,
+    is_managed_container,
+    list_managed_containers,
+    stop_container,
+)
+from app.node_service import get_node, inventory_for_node, start_on_node, stop_on_node
+from app.remote_agent import RemoteAgentClient, RemoteAgentError
 from app.quota_service import refresh_user_quota
 from app.settings_service import idle_policy_signature, load_settings
 from app.worker_share import worker_gpu_lock
@@ -230,6 +235,8 @@ def _mark_stopped_if_running(db, container_id: int, reason: str, now: datetime) 
     if not container or merge_cleanup_pending(container):
         return None
     reject_shares_for_exit(db, container, now=now)
+    from app.gpu_hours_service import close_container_gpu_segment
+    close_container_gpu_segment(db, container.id, ended_at=now)
     container.status = "stopped"
     container.stop_reason = reason
     container.stopped_at = now
@@ -759,6 +766,229 @@ def _recover_batch_jobs():
                 pass
 
 
+def _emit_sync_notification(db, container: ContainerModel, event_key: str, ntype: str, title: str, message: str, now: datetime) -> None:
+    if db.query(UserNotificationModel).filter(
+        UserNotificationModel.user_id == container.user_id,
+        UserNotificationModel.event_key == event_key,
+    ).first():
+        return
+    db.add(
+        UserNotificationModel(
+            user_id=container.user_id,
+            event_key=event_key,
+            type=ntype,
+            title=title,
+            message=message,
+            container_id=container.id,
+            container_name=container.name,
+            created_at=now,
+        )
+    )
+
+
+def _archive_missing_runtime_container(db, container: ContainerModel, now: datetime) -> None:
+    from app.gpu_hours_service import close_container_gpu_segment
+
+    original_name = container.name
+    reject_shares_for_exit(db, container, now=now)
+    close_container_gpu_segment(db, container.id, ended_at=container.stopped_at or now)
+    suffix = f"-missing-{container.id}-{int(now.timestamp())}"
+    container.name = f"{original_name[:max(1, 128 - len(suffix))]}{suffix}"
+    container.status = "removed"
+    container.stopped_at = container.stopped_at or now
+    container.removed_at = now
+    container.removal_reason = "宿主机容器已不存在（自动状态同步）"
+    container.container_id = None
+    _reset_idle_state(container)
+    container.pending_share_json = None
+    _emit_sync_notification(
+        db,
+        container,
+        f"container-missing-{container.id}",
+        "container_runtime_missing",
+        "容器记录已同步清理",
+        f"容器 {original_name} 在宿主机上已不存在，系统已自动同步状态并释放配额，个人工作区数据保留。",
+        now,
+    )
+    db.commit()
+
+
+def _runtime_rows_for_node(db, node_id: str) -> list[dict] | None:
+    if node_id == NODE_ID:
+        try:
+            return list_managed_containers()
+        except Exception as exc:
+            logger.warning("读取本机 Docker 容器状态失败，跳过本轮状态同步: %s", exc)
+            return None
+    if NODE_ROLE != "master":
+        return None
+    node = get_node(db, node_id)
+    if not node or not node.enabled:
+        return None
+    try:
+        rows = RemoteAgentClient(node.base_url, node.agent_token).list_containers()
+        return rows if isinstance(rows, list) else None
+    except (RemoteAgentError, RuntimeError, ValueError) as exc:
+        logger.warning("读取远端节点 %s 容器状态失败，跳过本轮状态同步: %s", node_id, exc)
+        return None
+
+
+def reconcile_container_runtime_states(db, now: Optional[datetime] = None) -> dict[str, int]:
+    """同步数据库 SSH 容器状态与宿主机 Docker 实际状态：
+    1. 宿主机异常重启后自动拉起未到期且数据库为 running 的用户容器（并补齐 unless-stopped 策略）；
+    2. 停机期间已到期的容器直接落库为 expired 停止，不误启动且按到期时间封账；
+    3. 宿主机上已彻底不存在的容器归档为 removed 并释放配额与计费；
+    4. 数据库为 stopped 但宿主机仍在运行的幽灵容器自动停止。
+    """
+    from app.gpu_hours_service import close_container_gpu_segment
+
+    ts = now or datetime.now()
+    stats = {"restarted": 0, "stopped_expired": 0, "stopped_failed": 0, "archived_missing": 0, "stopped_ghost": 0}
+    candidates = db.query(ContainerModel).filter(
+        ContainerModel.status.in_(["running", "stopped"]),
+        ContainerModel.container_id.isnot(None),
+        ContainerModel.container_id != "",
+    ).all()
+    if not candidates:
+        return stats
+
+    by_node: dict[str, list[ContainerModel]] = {}
+    for c in candidates:
+        if merge_cleanup_pending(c):
+            continue
+        nid = c.node_id or NODE_ID
+        if nid != NODE_ID and NODE_ROLE != "master":
+            continue
+        by_node.setdefault(nid, []).append(c)
+
+    for node_id, rows in by_node.items():
+        runtime_list = _runtime_rows_for_node(db, node_id)
+        if runtime_list is None:
+            continue
+        runtime_by_id = {
+            row["container_id"]: row
+            for row in runtime_list
+            if isinstance(row, dict) and row.get("container_id")
+        }
+
+        for c in rows:
+            try:
+                db.refresh(c)
+                if merge_cleanup_pending(c) or not c.container_id:
+                    continue
+                rt = runtime_by_id.get(c.container_id)
+
+                if c.status == "stopped":
+                    if rt is not None and rt.get("status") in ("running", "restarting"):
+                        if stop_on_node(db, c):
+                            stats["stopped_ghost"] += 1
+                            logger.warning("已停止数据库状态为 stopped 的幽灵容器 %s (%s)", c.name, c.container_id)
+                    continue
+
+                if c.status != "running":
+                    continue
+
+                # Case 1: 宿主机已不存在该容器
+                if rt is None:
+                    # 本机容器二次确认确实 NotFound，防止异常过滤误判
+                    if node_id == NODE_ID and is_managed_container(c.container_id) is not None:
+                        continue
+                    _archive_missing_runtime_container(db, c, ts)
+                    stats["archived_missing"] += 1
+                    logger.warning("容器 %s 在节点 %s 上已不存在，已自动归档并释放配额", c.name, node_id)
+                    continue
+
+                rt_status = str(rt.get("status") or "")
+
+                # Case 2: 停机期间已到期
+                if c.expires_at and c.expires_at <= ts:
+                    if rt_status in ("running", "restarting"):
+                        marked = _stop_and_mark(db, c, "expired", ts)
+                        if marked:
+                            stats["stopped_expired"] += 1
+                    else:
+                        if node_id == NODE_ID:
+                            ensure_container_restart_policy(c.container_id, "no")
+                        reject_shares_for_exit(db, c, now=ts)
+                        close_container_gpu_segment(db, c.id, ended_at=min(ts, c.expires_at))
+                        c.status = "stopped"
+                        c.stop_reason = "expired"
+                        c.stopped_at = c.expires_at
+                        _reset_idle_state(c)
+                        db.commit()
+                        stats["stopped_expired"] += 1
+                    continue
+
+                # Case 3: 正常运行中 —— 静默补齐旧容器的 unless-stopped 策略
+                if rt_status == "running":
+                    if node_id == NODE_ID:
+                        ensure_container_restart_policy(c.container_id, "unless-stopped")
+                    continue
+
+                # Case 4: Docker 正在拉起中，等待下一轮
+                if rt_status == "restarting":
+                    continue
+
+                # Case 5: 未到期但宿主机已退出/未启动（典型场景：服务器异常重启）-> 自动恢复启动
+                start_result = start_on_node(db, c)
+                if start_result == "running":
+                    _reset_idle_state(c)
+                    db.commit()
+                    stats["restarted"] += 1
+                    logger.info("已自动恢复节点 %s 上未启动的用户容器 %s (%s)", node_id, c.name, c.container_id)
+                elif start_result == "not_found":
+                    _archive_missing_runtime_container(db, c, ts)
+                    stats["archived_missing"] += 1
+                else:
+                    if node_id == NODE_ID:
+                        ensure_container_restart_policy(c.container_id, "no")
+                    reject_shares_for_exit(db, c, now=ts)
+                    close_container_gpu_segment(db, c.id, ended_at=ts)
+                    c.status = "stopped"
+                    c.stop_reason = "runtime_sync_failed"
+                    c.stopped_at = ts
+                    _reset_idle_state(c)
+                    _emit_sync_notification(
+                        db,
+                        c,
+                        f"container-sync-stopped-{c.id}-{int(ts.timestamp())}",
+                        "container_sync_stopped",
+                        "容器异常停止且自动恢复失败",
+                        f"容器 {c.name} 在服务器重启或异常退出后未能自动启动，系统已将其状态同步为已停止并暂停 GPU 时计费，个人工作区数据保留。",
+                        ts,
+                    )
+                    db.commit()
+                    stats["stopped_failed"] += 1
+                    logger.warning("用户容器 %s 自动恢复启动失败，已同步为 stopped 并暂停计费", c.name)
+            except Exception:
+                db.rollback()
+                logger.exception("同步容器 %s 运行态失败", getattr(c, "name", getattr(c, "id", "unknown")))
+    return stats
+
+
+def _reconcile_container_runtime_states():
+    from app.api.containers import _share_action_lock
+
+    with _share_action_lock:
+        db = None
+        try:
+            db = SessionLocal()
+            reconcile_container_runtime_states(db)
+        except Exception:
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            logger.exception("容器运行态同步任务失败")
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+
 def start_scheduler():
     if scheduler.running:
         return
@@ -768,6 +998,7 @@ def start_scheduler():
     scheduler.add_job(_enforce_disk_quotas, IntervalTrigger(minutes=DISK_QUOTA_SCAN_INTERVAL_MINUTES), id="disk-quota", max_instances=1, coalesce=True)
     scheduler.add_job(_reclaim_idle_gpu_containers, IntervalTrigger(minutes=5), id="idle-gpu-reclaim", max_instances=1, coalesce=True)
     scheduler.add_job(_recover_pending_merges, IntervalTrigger(minutes=5), id="recover-gpu-merges", max_instances=1, coalesce=True)
+    scheduler.add_job(_reconcile_container_runtime_states, IntervalTrigger(minutes=1), id="reconcile-containers", max_instances=1, coalesce=True)
     if NODE_ROLE in {"standalone", "master"}:
         scheduler.add_job(_tick_batch_jobs, IntervalTrigger(seconds=10), id="batch-jobs-tick", max_instances=1, coalesce=True)
     if NODE_ROLE == "master":

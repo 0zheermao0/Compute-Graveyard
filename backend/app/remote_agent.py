@@ -114,6 +114,9 @@ class RemoteAgentClient:
     def finalize_merge(self, container_id: str, payload: dict) -> dict:
         return self._request("POST", f"/containers/{quote(container_id, safe='')}/merge/finalize", json=payload, timeout=AGENT_MERGE_TIMEOUT_SECONDS)
 
+    def start_container(self, container_id: str) -> dict:
+        return self._request("POST", f"/containers/{quote(container_id, safe='')}/start")
+
     def stop_container(self, container_id: str) -> dict:
         return self._request("POST", f"/containers/{quote(container_id, safe='')}/stop")
 

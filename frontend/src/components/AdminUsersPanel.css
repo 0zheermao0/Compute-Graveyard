@@ -505,6 +505,66 @@
   grid-column: 1 / -1;
   margin: 0;
 }
+.admin-users-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.admin-users-batch-bar .admin-users-result {
+  margin: 0;
+}
+.admin-users-batch-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.admin-users-group-select {
+  padding: 0.45rem 0.7rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.32);
+  color: var(--text, #e5e7eb);
+  font: inherit;
+  font-size: 0.8rem;
+}
+.admin-user-select-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: #34d399;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.admin-user-badge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.25);
+  background: rgba(16, 185, 129, 0.09);
+}
+.admin-user-gpu-hours-edit {
+  margin-top: 0.85rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.admin-user-gpu-hours-adjust-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+@media (max-width: 640px) {
+  .admin-user-gpu-hours-adjust-row {
+    grid-template-columns: 1fr;
+  }
+}
 .admin-users-panel button:focus-visible,
 .admin-users-panel summary:focus-visible,
 .admin-users-field input:focus-visible {

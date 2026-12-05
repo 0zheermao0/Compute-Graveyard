@@ -108,6 +108,155 @@
   background: #f87171;
 }
 
+.dashboard-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.dashboard-quota-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.dashboard-quota-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 36px;
+  padding: 0 0.7rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+
+.dashboard-quota-chip:hover {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.dashboard-quota-chip > svg {
+  color: #6ee7b7;
+  flex-shrink: 0;
+}
+
+.dashboard-quota-chip-text {
+  white-space: nowrap;
+}
+
+.dashboard-chip-meter {
+  display: inline-block;
+  width: 34px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: rgba(255, 255, 255, 0.14);
+  flex-shrink: 0;
+}
+
+.dashboard-chip-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: #34d399;
+  transition: width 0.3s ease;
+}
+
+.dashboard-quota-chip.warn {
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.dashboard-quota-chip.warn > svg {
+  color: #fbbf24;
+}
+
+.dashboard-quota-chip.warn .dashboard-chip-meter > span {
+  background: #fbbf24;
+}
+
+.dashboard-quota-chip.over {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.1);
+  color: #fca5a5;
+}
+
+.dashboard-quota-chip.over > svg {
+  color: #f87171;
+}
+
+.dashboard-quota-chip.over .dashboard-chip-meter > span {
+  background: #f87171;
+}
+
+.dashboard-checkin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.68rem 1.15rem;
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  font-weight: 700;
+}
+
+.dashboard-checkin-btn:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: rgba(52, 211, 153, 0.6);
+}
+
+.dashboard-checkin-btn.checked,
+.dashboard-checkin-btn:disabled {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+
+.dashboard-checkin-banner {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: -0.25rem 0 1rem;
+  padding: 0.7rem 1rem;
+  border-radius: var(--radius-md);
+  font-size: 0.86rem;
+}
+
+.dashboard-checkin-banner.ok {
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  background: rgba(16, 185, 129, 0.13);
+  color: #6ee7b7;
+}
+
+.dashboard-checkin-banner.err {
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+.dashboard-banner-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0.1rem 0.3rem;
+}
+
 /* ========== 主布局：左侧内容 + 右侧排行 ========== */
 .dashboard-twin .dashboard-body {
   position: relative;

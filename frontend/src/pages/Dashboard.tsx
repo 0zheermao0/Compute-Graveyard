@@ -1,6 +1,14 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
+import { CheckCircle2, Clock, HardDrive, Sparkles } from "lucide-react";
 import { fetcher } from "../api/client";
+import {
+  fetchMyGpuHours,
+  formatGpuHours,
+  gpuHoursUsagePercent,
+  performDailyCheckin,
+  type GpuHoursSummary,
+} from "../api/gpuHours";
 import ApplyModal from "../components/ApplyModal";
 import GPUTwin from "../components/GPUTwin";
 import GPUHistory from "../components/GPUHistory";
@@ -163,6 +171,12 @@ export default function Dashboard() {
   const [quota, setQuota] = useState<QuotaStatus | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(true);
   const [quotaError, setQuotaError] = useState(false);
+  const [gpuHours, setGpuHours] = useState<GpuHoursSummary | null>(null);
+  const [checkinBusy, setCheckinBusy] = useState(false);
+  const [checkinBanner, setCheckinBanner] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
   const [remoteLoaded, setRemoteLoaded] = useState(false);
   const [remoteError, setRemoteError] = useState("");
   const localPending = useRef(false);
@@ -262,6 +276,37 @@ export default function Dashboard() {
     }
   };
 
+  const loadGpuHours = async () => {
+    try {
+      const value = await fetchMyGpuHours();
+      if (mounted.current) setGpuHours(value);
+    } catch {
+      // 不阻断主看板渲染
+    }
+  };
+
+  const handleDailyCheckin = async () => {
+    if (checkinBusy || gpuHours?.checked_in_today) return;
+    setCheckinBusy(true);
+    setCheckinBanner(null);
+    try {
+      const result = await performDailyCheckin();
+      setGpuHours(result.summary);
+      setCheckinBanner({
+        type: "ok",
+        text: `签到成功！随机获得 +${result.awarded_hours} GPU时，本月剩余 ${formatGpuHours(result.summary.remaining_hours)} GPU时`,
+      });
+    } catch (err) {
+      setCheckinBanner({
+        type: "err",
+        text: err instanceof Error ? err.message : "签到失败，请稍后重试",
+      });
+      await loadGpuHours();
+    } finally {
+      setCheckinBusy(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
     mounted.current = true;
@@ -276,10 +321,12 @@ export default function Dashboard() {
     loadLocal();
     loadRemote();
     loadQuota(true);
+    loadGpuHours();
     const id = setInterval(() => {
       loadLocal();
       loadRemote();
       loadQuota();
+      loadGpuHours();
     }, 10000);
     return () => {
       active = false;
@@ -324,6 +371,7 @@ export default function Dashboard() {
         }]
     : [];
   const quotaBlocked = Boolean(quota && !quota.quota_exempt && (!quota.scan_complete || quota.blocked));
+  const gpuHoursExhausted = Boolean(gpuHours && !gpuHours.exempt && gpuHours.exhausted);
   const applyDisabled = quotaLoading || quotaError || quotaBlocked;
 
   if (error && !data) {
@@ -336,7 +384,51 @@ export default function Dashboard() {
       <div className="dashboard-twin-glow" aria-hidden />
       <div className="dashboard-header">
         <h1>资源看板</h1>
-        <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap" }}>
+        <div className="dashboard-header-actions">
+          {((quota && !quota.quota_exempt) || gpuHours) && (
+            <div className="dashboard-quota-strip" aria-label="个人配额概览">
+              {quota && !quota.quota_exempt && (
+                <button
+                  type="button"
+                  className={`dashboard-quota-chip ${quotaBlocked ? "over" : ""}`}
+                  onClick={() => navigate("/workspace")}
+                  title={`工作区空间：已用 ${formatGiB(quota.usage_bytes)} / ${formatGiB(quota.quota_bytes)}（点击前往工作区）`}
+                >
+                  <HardDrive size={13} aria-hidden="true" />
+                  <span className="dashboard-quota-chip-text">
+                    {formatGiB(quota.usage_bytes)}/{formatGiB(quota.quota_bytes)}
+                  </span>
+                  <span className="dashboard-chip-meter">
+                    <span style={{ width: `${quotaPercent(quota)}%` }} />
+                  </span>
+                </button>
+              )}
+              {gpuHours && (
+                <button
+                  type="button"
+                  className={`dashboard-quota-chip ${gpuHoursExhausted ? "over" : gpuHoursUsagePercent(gpuHours) >= 80 && !gpuHours.exempt ? "warn" : ""}`}
+                  onClick={() => navigate("/profile?tab=gpu-hours")}
+                  title={
+                    gpuHours.exempt
+                      ? `管理员豁免 GPU 时配额 · 本月已用 ${formatGpuHours(gpuHours.used_hours)} GPU时（点击查看明细）`
+                      : `${gpuHours.quota_source === "custom" ? "个人自定义配额" : gpuHours.group_name || "默认配额"} · 剩余 ${formatGpuHours(gpuHours.remaining_hours)} / ${formatGpuHours(gpuHours.total_quota_hours)} GPU时（基础 ${formatGpuHours(gpuHours.base_quota_hours)} + 奖励/调整 ${formatGpuHours(gpuHours.bonus_hours)} · 已用 ${formatGpuHours(gpuHours.used_hours)}${gpuHours.active_gpu_count > 0 ? ` · ${gpuHours.active_gpu_count}卡计费中` : ""}，点击查看明细）`
+                  }
+                >
+                  <Clock size={13} aria-hidden="true" />
+                  <span className="dashboard-quota-chip-text">
+                    {gpuHours.exempt
+                      ? "GPU时 豁免"
+                      : `${formatGpuHours(gpuHours.remaining_hours)}/${formatGpuHours(gpuHours.total_quota_hours)} GPU时`}
+                  </span>
+                  {!gpuHours.exempt && (
+                    <span className="dashboard-chip-meter">
+                      <span style={{ width: `${gpuHoursUsagePercent(gpuHours)}%` }} />
+                    </span>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
           {nodeRole !== "worker" && dashboardNodes.some((n) => (n.queued_batch_gpu_count ?? 0) > 0) && (
             <button
               className="btn btn-frosted"
@@ -348,15 +440,62 @@ export default function Dashboard() {
             </button>
           )}
           <button
+            type="button"
+            className={`btn btn-frosted dashboard-checkin-btn ${gpuHours?.checked_in_today ? "checked" : ""}`}
+            onClick={() => void handleDailyCheckin()}
+            disabled={checkinBusy || Boolean(gpuHours?.checked_in_today)}
+            title={
+              gpuHours?.checked_in_today
+                ? `今日已签到，获得 +${gpuHours.today_checkin_hours ?? 0} GPU时`
+                : `每日签到随机领取 ${gpuHours?.checkin_min_hours ?? 1}–${gpuHours?.checkin_max_hours ?? 6} GPU时配额`
+            }
+          >
+            {gpuHours?.checked_in_today ? (
+              <>
+                <CheckCircle2 size={16} aria-hidden="true" />
+                今日已签到 (+{gpuHours.today_checkin_hours ?? 0} GPU时)
+              </>
+            ) : (
+              <>
+                <Sparkles size={16} aria-hidden="true" />
+                {checkinBusy ? "签到中…" : "每日签到"}
+              </>
+            )}
+          </button>
+          <button
             className="btn btn-primary"
             onClick={() => setShowApply(true)}
             disabled={applyDisabled}
-            title={quotaError ? "暂时无法确认工作区容量" : quotaBlocked ? "工作区超过磁盘配额，请先清理文件" : undefined}
+            title={
+              quotaError
+                ? "暂时无法确认工作区容量"
+                : quotaBlocked
+                  ? "工作区超过磁盘配额，请先清理文件"
+                  : gpuHoursExhausted
+                    ? "本月 GPU 时配额已耗尽，仅可申请纯 CPU 容器"
+                    : undefined
+            }
           >
             {quotaError ? "容量不可用，无法申请" : quotaBlocked ? "空间超限，无法申请" : "申请 GPU 容器"}
           </button>
         </div>
       </div>
+      {checkinBanner && (
+        <div
+          className={`dashboard-checkin-banner ${checkinBanner.type}`}
+          role={checkinBanner.type === "err" ? "alert" : "status"}
+        >
+          <span>{checkinBanner.text}</span>
+          <button
+            type="button"
+            className="dashboard-banner-close"
+            aria-label="关闭提示"
+            onClick={() => setCheckinBanner(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {(quotaError || quotaBlocked) && (
         <div className="dashboard-quota-alert">
           {quotaError || (quota && !quota.scan_complete)
@@ -364,22 +503,14 @@ export default function Dashboard() {
             : `工作区已使用 ${formatGiB(quota!.usage_bytes)} / ${formatGiB(quota!.quota_bytes)}，请前往工作区清理文件后再申请。`}
         </div>
       )}
+      {gpuHoursExhausted && (
+        <div className="dashboard-quota-alert">
+          本月 GPU 时配额已耗尽（已用 {formatGpuHours(gpuHours!.used_hours)} / 总计 {formatGpuHours(gpuHours!.total_quota_hours)} GPU时），暂时无法申请新 GPU 容器、合并 GPU 或续租 GPU 容器。可通过每日签到或完成排队式 GPU 任务获取额外配额（纯 CPU 容器不受影响）。
+        </div>
+      )}
 
       <div className="dashboard-body">
         <div className="dashboard-main">
-          {quota && !quota.quota_exempt && (
-            <section className="system-load">
-              <h2>个人空间</h2>
-              <div className="load-cards">
-                <div className={`load-card disk-quota-card ${quotaBlocked ? "over" : ""}`}>
-                  <span className="load-label">工作区用量</span>
-                  <span className="load-value">{formatGiB(quota.usage_bytes)} / {formatGiB(quota.quota_bytes)}</span>
-                  <span className="dashboard-quota-meter"><span style={{ width: `${quotaPercent(quota)}%` }} /></span>
-                </div>
-              </div>
-            </section>
-          )}
-
           <section className="dashboard-nodes">
             {dashboardNodes.map((node) => (
               <article className={`dashboard-node ${node.online ? "online" : "offline"}`} key={node.node_id}>
@@ -526,6 +657,7 @@ export default function Dashboard() {
             setShowApply(false);
             loadLocal();
             loadRemote();
+            loadGpuHours();
           }}
         />
       )}

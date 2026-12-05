@@ -139,7 +139,6 @@ export default function BatchJobs() {
             <div className="batch-kpi-card">
               <span>单任务上限</span>
               <strong>{policy.max_timeout_hours}h · {policy.user_max_gpus} 卡</strong>
-              <small>默认超时 {policy.default_timeout_hours}h · {policy.mem_gb_per_gpu}GB/卡</small>
             </div>
           </div>
 

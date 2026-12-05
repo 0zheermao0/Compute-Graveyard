@@ -22,7 +22,9 @@ type NotificationType =
   | "batch_job_failed"
   | "batch_job_timed_out"
   | "batch_job_cancelled"
-  | "gpu_mode_share_rejected";
+  | "gpu_mode_share_rejected"
+  | "container_runtime_missing"
+  | "container_sync_stopped";
 
 interface NotificationItem {
   id: string;
@@ -80,6 +82,7 @@ export default function Notifications() {
        if (item.type === "gpu_idle_reclaimed") return { ...item, category: "回收", priority: 2 };
        if (item.type.startsWith("batch_job_")) return { ...item, category: "排队任务", priority: 2 };
        if (item.type === "gpu_mode_share_rejected") return { ...item, category: "显卡模式", priority: 2 };
+       if (item.type === "container_runtime_missing" || item.type === "container_sync_stopped") return { ...item, category: "容器同步", priority: 2 };
        return { ...item, category: "进度", priority: 3 };
     }).sort((a, b) => {
       if (a.priority !== b.priority) return a.priority - b.priority;

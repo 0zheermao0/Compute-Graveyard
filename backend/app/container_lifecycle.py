@@ -96,6 +96,8 @@ def remove_container_record(
         return result
 
     removed_at = now or datetime.now()
+    from app.gpu_hours_service import close_container_gpu_segment
+    close_container_gpu_segment(db, container.id, ended_at=container.stopped_at or removed_at)
     from app.reputation_service import record_configured_event
     if notification_type == "gpu_idle_reclaimed":
         record_configured_event(db, container.user_id, f"idle-reclaim-{container.id}", "idle_reclaim", container.id)

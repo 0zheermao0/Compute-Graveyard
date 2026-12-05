@@ -5,18 +5,24 @@ from dataclasses import asdict, dataclass
 
 from app.config import (
     DEFAULT_BATCH_ALLOWED_IMAGES,
+    DEFAULT_BATCH_JOB_REWARD_DAILY_LIMIT,
+    DEFAULT_BATCH_JOB_REWARD_GPU_HOURS,
+    DEFAULT_BATCH_JOB_REWARD_MIN_RUNTIME_SECONDS,
     DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER,
     DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER,
     DEFAULT_BATCH_MAX_TIMEOUT_HOURS,
     DEFAULT_BATCH_MEM_GB_PER_GPU,
     DEFAULT_BATCH_TIMEOUT_HOURS,
     DEFAULT_CPU_MEM_GB,
+    DEFAULT_DAILY_CHECKIN_MAX_GPU_HOURS,
+    DEFAULT_DAILY_CHECKIN_MIN_GPU_HOURS,
     DEFAULT_GPU_MEM_GB_PER_GPU,
     DEFAULT_IDLE_GPU_DURATION_HOURS,
     DEFAULT_IDLE_GPU_MEMORY_THRESHOLD_PERCENT,
     DEFAULT_IDLE_GPU_RECLAIM_ENABLED,
     DEFAULT_IDLE_GPU_UTIL_THRESHOLD_PERCENT,
     DEFAULT_MAX_GPU_SHARING_USERS,
+    DEFAULT_MONTHLY_GPU_HOURS,
     MAX_LEASE_DAYS,
     MAX_REPUTATION_SCORE,
 )
@@ -53,6 +59,12 @@ class SettingsValues:
     batch_max_running_jobs_per_user: int = DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER
     batch_mem_gb_per_gpu: int = DEFAULT_BATCH_MEM_GB_PER_GPU
     batch_allowed_images: str = DEFAULT_BATCH_ALLOWED_IMAGES
+    default_monthly_gpu_hours: int = DEFAULT_MONTHLY_GPU_HOURS
+    batch_job_reward_gpu_hours: int = DEFAULT_BATCH_JOB_REWARD_GPU_HOURS
+    batch_job_reward_min_runtime_seconds: int = DEFAULT_BATCH_JOB_REWARD_MIN_RUNTIME_SECONDS
+    batch_job_reward_daily_limit: int = DEFAULT_BATCH_JOB_REWARD_DAILY_LIMIT
+    daily_checkin_min_gpu_hours: int = DEFAULT_DAILY_CHECKIN_MIN_GPU_HOURS
+    daily_checkin_max_gpu_hours: int = DEFAULT_DAILY_CHECKIN_MAX_GPU_HOURS
 
 
 def parse_bool(value, default: bool) -> bool:
@@ -103,6 +115,18 @@ def validate_settings(values: SettingsValues) -> None:
         raise ValueError("排队任务单卡内存配额必须在 1 到 1024 GB 之间")
     if not isinstance(values.batch_allowed_images, str) or len(values.batch_allowed_images) > 8192 or "\x00" in values.batch_allowed_images:
         raise ValueError("排队任务允许镜像列表格式无效")
+    if type(values.default_monthly_gpu_hours) is not int or not 0 <= values.default_monthly_gpu_hours <= 1_000_000:
+        raise ValueError("默认月 GPU 时配额必须为 0 到 1000000 之间的整数")
+    if type(values.batch_job_reward_gpu_hours) is not int or not 0 <= values.batch_job_reward_gpu_hours <= 10_000:
+        raise ValueError("排队任务成功奖励 GPU 时必须为 0 到 10000 之间的整数")
+    if type(values.batch_job_reward_min_runtime_seconds) is not int or not 0 <= values.batch_job_reward_min_runtime_seconds <= 86400:
+        raise ValueError("排队任务奖励最短运行时间必须为 0 到 86400 秒之间的整数")
+    if type(values.batch_job_reward_daily_limit) is not int or not 0 <= values.batch_job_reward_daily_limit <= 1000:
+        raise ValueError("每用户每日排队任务奖励上限必须为 0 到 1000 之间的整数")
+    if type(values.daily_checkin_min_gpu_hours) is not int or not 0 <= values.daily_checkin_min_gpu_hours <= 1000:
+        raise ValueError("每日签到随机下限必须为 0 到 1000 之间的整数")
+    if type(values.daily_checkin_max_gpu_hours) is not int or not values.daily_checkin_min_gpu_hours <= values.daily_checkin_max_gpu_hours <= 1000:
+        raise ValueError("每日签到随机上限必须不小于下限且不超过 1000")
 
 
 def parse_allowed_images(raw: str) -> list[str]:
@@ -137,6 +161,12 @@ def load_settings(db) -> SettingsValues:
         batch_max_running_jobs_per_user=int(rows.get("batch_max_running_jobs_per_user", DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER)),
         batch_mem_gb_per_gpu=int(rows.get("batch_mem_gb_per_gpu", DEFAULT_BATCH_MEM_GB_PER_GPU)),
         batch_allowed_images=str(rows.get("batch_allowed_images", DEFAULT_BATCH_ALLOWED_IMAGES)),
+        default_monthly_gpu_hours=int(rows.get("default_monthly_gpu_hours", DEFAULT_MONTHLY_GPU_HOURS)),
+        batch_job_reward_gpu_hours=int(rows.get("batch_job_reward_gpu_hours", DEFAULT_BATCH_JOB_REWARD_GPU_HOURS)),
+        batch_job_reward_min_runtime_seconds=int(rows.get("batch_job_reward_min_runtime_seconds", DEFAULT_BATCH_JOB_REWARD_MIN_RUNTIME_SECONDS)),
+        batch_job_reward_daily_limit=int(rows.get("batch_job_reward_daily_limit", DEFAULT_BATCH_JOB_REWARD_DAILY_LIMIT)),
+        daily_checkin_min_gpu_hours=int(rows.get("daily_checkin_min_gpu_hours", DEFAULT_DAILY_CHECKIN_MIN_GPU_HOURS)),
+        daily_checkin_max_gpu_hours=int(rows.get("daily_checkin_max_gpu_hours", DEFAULT_DAILY_CHECKIN_MAX_GPU_HOURS)),
         **{key: int(rows.get(key, field.default)) for key, field in SettingsValues.__dataclass_fields__.items()
            if key.startswith("reputation_")},
     )

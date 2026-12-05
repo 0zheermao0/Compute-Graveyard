@@ -151,7 +151,11 @@ def _finalize_job(db, job: BatchJobModel, *, force_stop: bool = False, forced_st
         job.result_summary_json = json.dumps(summary, ensure_ascii=False) if summary is not None else job.result_summary_json
         job.finished_at = datetime.now()
         job.status = final_status
-        emit_batch_job_notification(db, job)
+        rewarded_gpu_hours = 0
+        if final_status == "succeeded":
+            from app.gpu_hours_service import maybe_award_batch_job_gpu_hours
+            rewarded_gpu_hours = maybe_award_batch_job_gpu_hours(db, job, now=job.finished_at)
+        emit_batch_job_notification(db, job, rewarded_gpu_hours=rewarded_gpu_hours)
         db.commit()
 
 

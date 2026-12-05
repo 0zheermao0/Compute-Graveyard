@@ -57,6 +57,12 @@ def _synchronized_share_action(func):
 
 
 from app.reputation_service import enforce_lease, gpu_max_lease_days, gpu_restricted, enforce_gpu_action
+from app.gpu_hours_service import (
+    enforce_gpu_hours_available,
+    is_gpu_hours_exhausted,
+    open_container_gpu_segment,
+    resize_container_gpu_segment,
+)
 
 
 def _memory_setting_gb(db, key: str, default: int) -> int:
@@ -105,7 +111,7 @@ def _resolve_container_memory_gb(
 
 @router.get("/application-policy")
 def application_policy(user=Depends(get_current_user_or_personal), db=Depends(get_db)):
-    allowed = not gpu_restricted(db, user)
+    allowed = (not gpu_restricted(db, user)) and (not is_gpu_hours_exhausted(db, user))
     return {
         "gpu_max_lease_days": gpu_max_lease_days(db, user),
         "cpu_max_lease_days": MAX_LEASE_DAYS,
@@ -268,6 +274,7 @@ def _finish_remote_share(db, c, payload, node, result):
     c.expires_at = datetime.now() + timedelta(days=allowed_days)
     c.pending_share_json = None
     c.status = "running"
+    open_container_gpu_segment(db, c)
     db.commit()
     _close_pending_gpu_shares_at_limit(db, c.user_id)
 
@@ -378,6 +385,7 @@ def _reconcile_remote_shares(db, user_id):
                 continue
             try:
                 enforce_gpu_action(db, user, "GPU 共用申请")
+                enforce_gpu_hours_available(db, user, "创建共用 GPU 容器")
                 enforce_lease(db, user, payload["lease_days"])
             except HTTPException:
                 continue
@@ -561,6 +569,7 @@ def _perform_merge(db, target: ContainerModel, additional: list[int], user: User
         resize_container_history(db, node.id, old_id, replacement_id, new_gpus)
         if shrinking:
             _finish_idle_shrink(db, target, new_gpus, old_id)
+        resize_container_gpu_segment(db, target, len(new_gpus))
         target.pending_share_json = None
         target.status = "running"
         db.commit()
@@ -605,11 +614,13 @@ def recover_incomplete_merges(db) -> None:
                 resize_container_history(db, node.id, payload["old_id"], payload.get("replacement_id") or target.container_id, kept)
                 if payload.get("shrink_gpus"):
                     _finish_idle_shrink(db, target, payload["shrink_gpus"], payload["old_id"])
+                resize_container_gpu_segment(db, target, len(kept))
                 if pending and pending.status == "pending_share_approval":
                     _close_merge_request(pending)
             else:
                 _merge_action(node, "rollback", payload["old_id"], action)
                 target.gpu_ids = ",".join(map(str, payload["old_gpus"]))
+                resize_container_gpu_segment(db, target, len(payload["old_gpus"]))
                 if "old_mem_limit_gb" in payload:
                     target.mem_limit_gb = payload["old_mem_limit_gb"]
                 if pending and pending.status == "pending_share_approval" and payload.get("previous_approval"):
@@ -640,6 +651,11 @@ def _provision_running_container(db, c: ContainerModel, lease_days: int, previou
 
     gpu_ids = [int(x) for x in c.gpu_ids.split(",")] if c.gpu_ids else []
     if gpu_ids:
+        enforce_gpu_hours_available(
+            db,
+            user,
+            "合并 GPU" if c.target_container_id is not None else "创建 GPU 容器",
+        )
         from app.gpu_mode_service import active_batch_jobs_by_gpu, find_batch_mode_gpus, runtime_batch_gpu_ids
         target_node_id = c.node_id or NODE_ID
         batch_mode = find_batch_mode_gpus(db, target_node_id, gpu_ids)
@@ -716,6 +732,7 @@ def _provision_running_container(db, c: ContainerModel, lease_days: int, previou
     c.status = "running"
     c.pending_share_json = None
     c.expires_at = expires_at
+    open_container_gpu_segment(db, c)
     try:
         db.commit()
     except Exception:
@@ -739,6 +756,13 @@ def apply_container(req: ContainerApplyRequest, user=Depends(get_current_user_or
     if not quota.allowed:
         detail = "暂时无法确认工作区容量，请稍后重试" if not quota.scan_complete else "工作区已超过磁盘配额，请清理文件后再申请容器"
         raise HTTPException(status_code=400, detail=detail)
+
+    if not req.cpu_only:
+        enforce_gpu_hours_available(
+            db,
+            user,
+            "合并 GPU" if req.target_container_id is not None else "申请 GPU 容器",
+        )
 
     if req.target_container_id is None:
         enforce_lease(db, user, req.lease_days, gpu=not req.cpu_only)
@@ -940,6 +964,8 @@ def apply_container(req: ContainerApplyRequest, user=Depends(get_current_user_or
     )
     db.add(c)
     try:
+        db.flush()
+        open_container_gpu_segment(db, c)
         db.commit()
     except Exception:
         db.rollback()
@@ -1210,6 +1236,8 @@ def approve_share(container_id: int, user=Depends(get_current_user), db=Depends(
         if not quota.allowed:
             detail = "暂时无法确认申请人的工作区容量，请稍后重试" if not quota.scan_complete else "申请人的工作区已超过磁盘配额，清理文件后才能创建容器"
             raise HTTPException(status_code=400, detail=detail)
+        if c.gpu_ids:
+            enforce_gpu_hours_available(db, applicant, "创建或合并 GPU 容器")
 
     previous_approval = c.pending_share_json
     me["approved"] = True

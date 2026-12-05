@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import {
   UsersRound,
+  FolderKanban,
   Boxes,
   Server,
   SlidersHorizontal,
@@ -8,12 +9,15 @@ import {
   UserCheck,
   Activity,
   ChevronRight,
+  Clock,
   Plus,
   RefreshCw,
   Search,
 } from "lucide-react";
 import { fetcher } from "../api/client";
+import type { UserGroup } from "../api/gpuHours";
 import AdminUsersPanel from "../components/AdminUsersPanel";
+import AdminUserGroupsPanel from "../components/AdminUserGroupsPanel";
 import { AdminBatchJobsPanel, AdminGpuModesPanel } from "../components/AdminGpuModesPanel";
 import "./Admin.css";
 import "./AdminWorkspace.css";
@@ -38,6 +42,18 @@ export interface User {
   scan_complete: boolean;
   usage_checked_at?: string | null;
   quota_exempt?: boolean;
+  group_id?: number | null;
+  group_name?: string | null;
+  monthly_gpu_hours_override?: number | null;
+  gpu_hours_quota_source?: string;
+  gpu_hours_monthly_quota?: number;
+  gpu_hours_bonus?: number;
+  gpu_hours_total?: number;
+  gpu_hours_used?: number;
+  gpu_hours_remaining?: number;
+  gpu_hours_exhausted?: boolean;
+  gpu_hours_exempt?: boolean;
+  gpu_hours_active_gpus?: number;
 }
 
 export interface PendingUser {
@@ -94,6 +110,12 @@ interface SystemSettings {
   batch_max_running_jobs_per_user: number;
   batch_mem_gb_per_gpu: number;
   batch_allowed_images: string;
+  default_monthly_gpu_hours: number;
+  batch_job_reward_gpu_hours: number;
+  batch_job_reward_min_runtime_seconds: number;
+  batch_job_reward_daily_limit: number;
+  daily_checkin_min_gpu_hours: number;
+  daily_checkin_max_gpu_hours: number;
 }
 
 interface GPUInfo {
@@ -195,6 +217,12 @@ const defaultSettings: SystemSettings = {
   batch_max_running_jobs_per_user: 2,
   batch_mem_gb_per_gpu: 32,
   batch_allowed_images: "",
+  default_monthly_gpu_hours: 700,
+  batch_job_reward_gpu_hours: 3,
+  batch_job_reward_min_runtime_seconds: 60,
+  batch_job_reward_daily_limit: 5,
+  daily_checkin_min_gpu_hours: 1,
+  daily_checkin_max_gpu_hours: 6,
 };
 
 const reputationFields = [
@@ -349,8 +377,12 @@ function ConfirmDialog({
 
 export default function Admin() {
   const [activeModule, setActiveModule] = useState<
-    "users" | "containers" | "nodes" | "policies"
+    "users" | "groups" | "containers" | "nodes" | "policies"
   >("users");
+  const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsError, setGroupsError] = useState("");
+  const [groupSaving, setGroupSaving] = useState(false);
   const [usersLoading, setUsersLoading] = useState(true);
   const [usersError, setUsersError] = useState("");
   const [pendingLoading, setPendingLoading] = useState(true);
@@ -388,6 +420,21 @@ export default function Admin() {
   const [memoryQuotaDrafts, setMemoryQuotaDrafts] = useState<
     Record<number, string>
   >({});
+  const [gpuHoursQuotaDrafts, setGpuHoursQuotaDrafts] = useState<
+    Record<number, string>
+  >({});
+  const [gpuHoursAdjustDrafts, setGpuHoursAdjustDrafts] = useState<
+    Record<number, string>
+  >({});
+  const [gpuHoursAdjustReasonDrafts, setGpuHoursAdjustReasonDrafts] = useState<
+    Record<number, string>
+  >({});
+  const [gpuHoursQuotaSaving, setGpuHoursQuotaSaving] = useState<number | null>(
+    null,
+  );
+  const [gpuHoursAdjustSaving, setGpuHoursAdjustSaving] = useState<number | null>(
+    null,
+  );
   const [reputationDrafts, setReputationDrafts] = useState<Record<number, string>>({});
   const [reputationSaving, setReputationSaving] = useState<number | null>(null);
   const reputationLock = useRef(false);
@@ -447,6 +494,7 @@ export default function Admin() {
     diskUserId?: number;
     gpuUserId?: number;
     memoryUserId?: number;
+    gpuHoursUserId?: number;
     reputationUserId?: number;
   }) => {
     const requestId = ++usersRequestRef.current;
@@ -511,6 +559,28 @@ export default function Admin() {
             current[user.id] !== oldStr;
           drafts[user.id] =
             dirty && reset?.memoryUserId !== user.id
+              ? current[user.id]
+              : nextStr;
+          return drafts;
+        }, {}),
+      );
+      setGpuHoursQuotaDrafts((current) =>
+        data.reduce<Record<number, string>>((drafts, user) => {
+          const oldUser = previous.get(user.id);
+          const oldStr =
+            oldUser?.monthly_gpu_hours_override != null
+              ? String(oldUser.monthly_gpu_hours_override)
+              : "";
+          const nextStr =
+            user.monthly_gpu_hours_override != null
+              ? String(user.monthly_gpu_hours_override)
+              : "";
+          const dirty =
+            oldUser &&
+            current[user.id] !== undefined &&
+            current[user.id] !== oldStr;
+          drafts[user.id] =
+            dirty && reset?.gpuHoursUserId !== user.id
               ? current[user.id]
               : nextStr;
           return drafts;
@@ -604,8 +674,55 @@ export default function Admin() {
     }
   };
 
+  const loadUserGroups = async () => {
+    setGroupsLoading(true);
+    setGroupsError("");
+    try {
+      const data = await fetcher<UserGroup[]>("/admin/user-groups");
+      setUserGroups(data);
+    } catch (e) {
+      setGroupsError(e instanceof Error ? e.message : "用户组列表加载失败");
+    } finally {
+      setGroupsLoading(false);
+    }
+  };
+
+  const handleAssignUserGroup = async (userId: number, groupId: number | null) => {
+    setGroupSaving(true);
+    try {
+      await fetcher(`/admin/users/${userId}/group`, {
+        method: "PUT",
+        body: JSON.stringify({ group_id: groupId }),
+      });
+      await Promise.all([loadUsers(), loadUserGroups()]);
+      pushToast("用户组已更新", "success");
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "用户组更新失败", "error");
+    } finally {
+      setGroupSaving(false);
+    }
+  };
+
+  const handleBatchAssignGroup = async (userIds: number[], groupId: number | null) => {
+    if (!userIds.length) return;
+    setGroupSaving(true);
+    try {
+      await fetcher("/admin/users/batch-group", {
+        method: "POST",
+        body: JSON.stringify({ user_ids: userIds, group_id: groupId }),
+      });
+      await Promise.all([loadUsers(), loadUserGroups()]);
+      pushToast(`已批量更新 ${userIds.length} 位用户的用户组`, "success");
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "批量设置用户组失败", "error");
+    } finally {
+      setGroupSaving(false);
+    }
+  };
+
   useEffect(() => {
     loadUsers();
+    loadUserGroups();
     loadPendingUsers();
     loadContainers();
     let active = true;
@@ -929,6 +1046,73 @@ export default function Admin() {
     }
   };
 
+  const handleSaveGpuHoursQuota = async (userId: number, resetToGroup = false) => {
+    const raw = resetToGroup ? "" : (gpuHoursQuotaDrafts[userId] ?? "").trim();
+    let payloadHours: number | null = null;
+    if (raw !== "") {
+      const hours = Number(raw);
+      if (!Number.isSafeInteger(hours) || hours < 0 || hours > 1_000_000) {
+        pushToast("月 GPU 时配额必须为 0–1000000 之间的整数，或留空恢复跟随用户组/默认", "error");
+        return;
+      }
+      payloadHours = hours;
+    }
+    setGpuHoursQuotaSaving(userId);
+    try {
+      await fetcher(`/admin/users/${userId}/gpu-hours-quota`, {
+        method: "PUT",
+        body: JSON.stringify({ monthly_gpu_hours_override: payloadHours }),
+      });
+      await loadUsers({ gpuHoursUserId: userId });
+      pushToast(
+        payloadHours === null
+          ? "月 GPU 时配额已恢复跟随用户组/默认"
+          : `月 GPU 时配额已设置为 ${payloadHours} GPU时`,
+        "success",
+      );
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "月 GPU 时配额更新失败", "error");
+    } finally {
+      setGpuHoursQuotaSaving(null);
+    }
+  };
+
+  const handleAdjustGpuHours = async (userId: number) => {
+    const raw = (gpuHoursAdjustDrafts[userId] ?? "").trim();
+    const delta = Number(raw);
+    if (
+      raw === "" ||
+      !Number.isSafeInteger(delta) ||
+      delta === 0 ||
+      delta < -1_000_000 ||
+      delta > 1_000_000
+    ) {
+      pushToast("本月临时增减量必须为 -1000000~1000000 之间的非零整数", "error");
+      return;
+    }
+    const reason = (gpuHoursAdjustReasonDrafts[userId] ?? "").trim();
+    setGpuHoursAdjustSaving(userId);
+    try {
+      await fetcher(`/admin/users/${userId}/gpu-hours-adjust`, {
+        method: "POST",
+        body: JSON.stringify({ delta_hours: delta, reason }),
+      });
+      setGpuHoursAdjustDrafts((prev) => ({ ...prev, [userId]: "" }));
+      setGpuHoursAdjustReasonDrafts((prev) => ({ ...prev, [userId]: "" }));
+      await loadUsers();
+      pushToast(
+        delta > 0
+          ? `已为用户本月增加 +${delta} GPU时配额`
+          : `已为用户本月扣减 ${delta} GPU时配额`,
+        "success",
+      );
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "本月配额调整失败", "error");
+    } finally {
+      setGpuHoursAdjustSaving(null);
+    }
+  };
+
   const handleSaveReputation = async (userId: number, reset = false) => {
     if (reputationLock.current || quotaSaving !== null || gpuQuotaSaving !== null || memoryQuotaSaving !== null || quotaRefreshing !== null) return;
     const value = reset ? "0" : reputationDrafts[userId];
@@ -985,6 +1169,48 @@ export default function Admin() {
     const days3 = settingsDraft.reputation_tier3_max_days;
     if (days1 < 1 || days1 > 7 || days2 < 1 || days2 > days1 || days3 < 1 || days3 > days2) {
       pushToast("申请期限须为 1–7 天，各档期限不得递增", "error");
+      return;
+    }
+    if (
+      !Number.isSafeInteger(settingsDraft.default_monthly_gpu_hours) ||
+      settingsDraft.default_monthly_gpu_hours < 0 ||
+      settingsDraft.default_monthly_gpu_hours > 1_000_000
+    ) {
+      pushToast("默认月 GPU 时配额须为 0–1000000 的整数", "error");
+      return;
+    }
+    if (
+      !Number.isSafeInteger(settingsDraft.daily_checkin_min_gpu_hours) ||
+      !Number.isSafeInteger(settingsDraft.daily_checkin_max_gpu_hours) ||
+      settingsDraft.daily_checkin_min_gpu_hours < 0 ||
+      settingsDraft.daily_checkin_max_gpu_hours < settingsDraft.daily_checkin_min_gpu_hours ||
+      settingsDraft.daily_checkin_max_gpu_hours > 1000
+    ) {
+      pushToast("每日签到随机范围须为 0–1000 的整数，且上限不小于下限", "error");
+      return;
+    }
+    if (
+      !Number.isSafeInteger(settingsDraft.batch_job_reward_gpu_hours) ||
+      settingsDraft.batch_job_reward_gpu_hours < 0 ||
+      settingsDraft.batch_job_reward_gpu_hours > 10000
+    ) {
+      pushToast("排队任务成功奖励 GPU 时须为 0–10000 的整数", "error");
+      return;
+    }
+    if (
+      !Number.isSafeInteger(settingsDraft.batch_job_reward_min_runtime_seconds) ||
+      settingsDraft.batch_job_reward_min_runtime_seconds < 0 ||
+      settingsDraft.batch_job_reward_min_runtime_seconds > 86400
+    ) {
+      pushToast("排队任务奖励最短运行时间须为 0–86400 秒的整数", "error");
+      return;
+    }
+    if (
+      !Number.isSafeInteger(settingsDraft.batch_job_reward_daily_limit) ||
+      settingsDraft.batch_job_reward_daily_limit < 0 ||
+      settingsDraft.batch_job_reward_daily_limit > 1000
+    ) {
+      pushToast("每日排队任务奖励上限须为 0–1000 的整数", "error");
       return;
     }
     setSettingsSaving(true);
@@ -1115,6 +1341,12 @@ export default function Admin() {
       title: "用户管理",
       description: "账号、审批与个人配额",
       icon: UsersRound,
+    },
+    {
+      id: "groups",
+      title: "用户组",
+      description: "分组与月 GPU 时配额",
+      icon: FolderKanban,
     },
     {
       id: "containers",
@@ -2127,6 +2359,169 @@ export default function Admin() {
                     }}
                   />
                 </div>
+                <div className="setting-group-title admin-policy-title">
+                  <Clock size={18} aria-hidden="true" />
+                  <div>
+                    GPU 时配额与奖励策略
+                    <span>自然月刷新；SSH 式 GPU 容器消耗配额，签到与排队任务可获取额外配额</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-default-monthly-gpu-hours">
+                    <strong>默认月 GPU 时配额（未分组用户）</strong>
+                    <span className="setting-desc">
+                      未加入任何用户组的普通用户每月默认额度（管理员豁免）
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-default-monthly-gpu-hours"
+                      type="number"
+                      min={0}
+                      max={1000000}
+                      step={1}
+                      required
+                      value={settingsDraft.default_monthly_gpu_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          default_monthly_gpu_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>GPU时/月</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-checkin-min">
+                    <strong>每日签到随机获取下限</strong>
+                    <span className="setting-desc">
+                      资源看板每日签到随机赠送 GPU 时的最小值
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-checkin-min"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step={1}
+                      required
+                      value={settingsDraft.daily_checkin_min_gpu_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          daily_checkin_min_gpu_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>GPU时</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-checkin-max">
+                    <strong>每日签到随机获取上限</strong>
+                    <span className="setting-desc">
+                      资源看板每日签到随机赠送 GPU 时的最大值（默认 1–6）
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-checkin-max"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step={1}
+                      required
+                      value={settingsDraft.daily_checkin_max_gpu_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          daily_checkin_max_gpu_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>GPU时</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-batch-reward-hours">
+                    <strong>排队式 GPU 任务成功奖励</strong>
+                    <span className="setting-desc">
+                      单次正确且成功完成排队任务获得的 GPU 时（0 为关闭，默认 3）
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-batch-reward-hours"
+                      type="number"
+                      min={0}
+                      max={10000}
+                      step={1}
+                      required
+                      value={settingsDraft.batch_job_reward_gpu_hours}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_job_reward_gpu_hours: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>GPU时/次</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-batch-reward-min-sec">
+                    <strong>排队任务奖励最短运行时间</strong>
+                    <span className="setting-desc">
+                      防刷门槛：任务实际运行至少满该时长才发放奖励（0 为不限）
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-batch-reward-min-sec"
+                      type="number"
+                      min={0}
+                      max={86400}
+                      step={1}
+                      required
+                      value={settingsDraft.batch_job_reward_min_runtime_seconds}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_job_reward_min_runtime_seconds: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>秒</span>
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <label htmlFor="policy-batch-reward-daily-limit">
+                    <strong>每日排队任务奖励上限</strong>
+                    <span className="setting-desc">
+                      单用户每日最多触发任务奖励的次数（0 为不限，默认 5）
+                    </span>
+                  </label>
+                  <div className="setting-input-wrap">
+                    <input
+                      id="policy-batch-reward-daily-limit"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step={1}
+                      required
+                      value={settingsDraft.batch_job_reward_daily_limit}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          batch_job_reward_daily_limit: Number(e.target.value),
+                        }))
+                      }
+                    />
+                    <span>次/天</span>
+                  </div>
+                </div>
               </fieldset>
               <div className="setting-item setting-item-action">
                 <span className="admin-policy-save-note">
@@ -2218,6 +2613,36 @@ export default function Admin() {
             pendingError={pendingError}
             onRetryUsers={() => void loadUsers()}
             onRetryPending={() => void loadPendingUsers()}
+            userGroups={userGroups}
+            groupSaving={groupSaving}
+            onAssignUserGroup={handleAssignUserGroup}
+            onBatchAssignGroup={handleBatchAssignGroup}
+            gpuHoursQuotaDrafts={gpuHoursQuotaDrafts}
+            setGpuHoursQuotaDrafts={setGpuHoursQuotaDrafts}
+            gpuHoursQuotaSaving={gpuHoursQuotaSaving}
+            onSaveGpuHoursQuota={handleSaveGpuHoursQuota}
+            gpuHoursAdjustDrafts={gpuHoursAdjustDrafts}
+            setGpuHoursAdjustDrafts={setGpuHoursAdjustDrafts}
+            gpuHoursAdjustReasonDrafts={gpuHoursAdjustReasonDrafts}
+            setGpuHoursAdjustReasonDrafts={setGpuHoursAdjustReasonDrafts}
+            gpuHoursAdjustSaving={gpuHoursAdjustSaving}
+            onAdjustGpuHours={handleAdjustGpuHours}
+          />
+        </div>
+
+        <div id="admin-groups" hidden={activeModule !== "groups"}>
+          <AdminUserGroupsPanel
+            groups={userGroups}
+            users={users}
+            defaultMonthlyGpuHours={settings.default_monthly_gpu_hours}
+            loading={groupsLoading}
+            error={groupsError}
+            onRefresh={loadUserGroups}
+            onReloadAll={async () => {
+              await Promise.all([loadUserGroups(), loadUsers()]);
+            }}
+            onToast={pushToast}
+            onConfirm={askConfirm}
           />
         </div>
 

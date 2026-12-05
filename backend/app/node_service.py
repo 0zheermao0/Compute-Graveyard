@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from app.config import NODE_ID, NODE_NAME, NODE_PUBLIC_HOST, NODE_ROLE, NODE_SERVICE_SCHEME
 from app.database_models import ComputeNodeModel, ContainerModel, UserModel
-from app.docker_service import allocate_ssh_port, create_container, get_gpu_info, get_system_load, list_managed_containers, remove_container, stop_container
+from app.docker_service import allocate_ssh_port, create_container, get_gpu_info, get_system_load, list_managed_containers, remove_container, start_container, stop_container
 from app.gpu_mode_service import (
     active_batch_jobs_by_gpu,
     find_batch_mode_gpus,
@@ -389,6 +389,25 @@ def delete_provisioned_container(node: ComputeNodeModel, container_id: str) -> b
         return True
     except RemoteAgentError:
         return False
+
+
+def start_on_node(db, container: ContainerModel) -> str:
+    """在目标节点启动容器，返回 'running' | 'not_found' | 'error'。"""
+    if not container.container_id:
+        return "not_found"
+    if not container.node_id or container.node_id == NODE_ID:
+        res = start_container(container.container_id)
+        return str(res.get("status") or "error")
+    node = get_node(db, container.node_id)
+    if not node or not node.enabled:
+        return "error"
+    try:
+        res = RemoteAgentClient(node.base_url, node.agent_token).start_container(container.container_id)
+        return "running" if isinstance(res, dict) and res.get("status") == "running" else "error"
+    except RemoteAgentError as exc:
+        if "HTTP 404" in str(exc):
+            return "not_found"
+        return "error"
 
 
 def stop_on_node(db, container: ContainerModel) -> bool:

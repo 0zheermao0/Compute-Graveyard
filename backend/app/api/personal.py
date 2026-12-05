@@ -90,6 +90,7 @@ def personal_api_docs(user=Depends(get_current_user)):
             "containers": "GET /api/personal/containers: your running containers and connection credentials; GPU metrics are node-level snapshots, not per-container measurements.",
             "available": "GET /api/dashboard/available: online schedulable nodes, idle GPU metrics and system load. GPUs exclude occupied, shared and externally occupied cards. Nodes with no idle GPUs remain listed for CPU applications; system load does not guarantee available CPU capacity.",
             "policy": "GET /api/containers/application-policy: your current GPU/CPU lease limits and container memory limits.",
+            "gpu_hours": "GET /api/gpu-hours/me: your current month SSH GPU-hour quota, group quota, rewards, used hours, and remaining balance.",
             "apply": "POST /api/containers/apply: uses the same quotas, scheduling and sharing approvals as the website (supports optional mem_limit_gb within your memory limit). Check pending_share_approval in the response. Availability is a snapshot and is rechecked when applying.",
             "batch_policy": "GET /api/batch-jobs/policy: allowed images, timeout/queue limits, and per-node queued_batch GPU availability.",
             "batch_submit": "POST /api/batch-jobs: submit a validated batch experiment job to queued_batch GPUs.",

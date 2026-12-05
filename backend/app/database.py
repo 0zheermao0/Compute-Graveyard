@@ -67,6 +67,72 @@ def init_db():
     _migrate_passkeys()
     _migrate_reputation()
     _migrate_gpu_modes_and_batch_jobs()
+    _migrate_user_groups_and_gpu_hours()
+
+
+def _migrate_user_groups_and_gpu_hours(bind=None):
+    from datetime import datetime
+    from app.database_models import (
+        GpuHourRewardModel,
+        GpuHourUsageSegmentModel,
+        UserGroupModel,
+        UserModel,
+    )
+
+    bind = bind or engine
+    UserGroupModel.__table__.create(bind, checkfirst=True)
+    GpuHourUsageSegmentModel.__table__.create(bind, checkfirst=True)
+    GpuHourRewardModel.__table__.create(bind, checkfirst=True)
+    for table in (UserGroupModel.__table__, GpuHourUsageSegmentModel.__table__, GpuHourRewardModel.__table__):
+        for index in table.indexes:
+            index.create(bind, checkfirst=True)
+
+    _add_missing_columns(
+        bind,
+        "users",
+        {
+            "group_id": "INTEGER REFERENCES user_groups(id) ON DELETE SET NULL",
+            "monthly_gpu_hours_override": "INTEGER",
+        },
+    )
+    if inspect(bind).has_table("users"):
+        group_index = next((idx for idx in UserModel.__table__.indexes if idx.name == "ix_users_group_id"), None)
+        if group_index is not None:
+            group_index.create(bind, checkfirst=True)
+
+    # 为升级前已在运行的 SSH GPU 容器从当前时刻开启计费区间（幂等、不追扣历史）
+    if inspect(bind).has_table("containers") and inspect(bind).has_table("gpu_hour_usage_segments"):
+        now = datetime.now()
+        with bind.begin() as conn:
+            running_rows = conn.execute(
+                text(
+                    "SELECT id, user_id, name, gpu_ids FROM containers "
+                    "WHERE status IN ('running', 'merging') AND gpu_ids IS NOT NULL AND TRIM(gpu_ids) != ''"
+                )
+            ).fetchall()
+            for row in running_rows:
+                cid, uid, cname, raw_gpu_ids = row[0], row[1], row[2] or "", row[3] or ""
+                gpu_count = len([p for p in str(raw_gpu_ids).split(",") if p.strip()])
+                if gpu_count <= 0:
+                    continue
+                exists = conn.execute(
+                    text("SELECT 1 FROM gpu_hour_usage_segments WHERE container_id = :cid AND ended_at IS NULL LIMIT 1"),
+                    {"cid": cid},
+                ).first()
+                if exists is None:
+                    conn.execute(
+                        text(
+                            "INSERT INTO gpu_hour_usage_segments (user_id, container_id, container_name, gpu_count, started_at, ended_at) "
+                            "VALUES (:uid, :cid, :cname, :gpu_count, :started_at, NULL)"
+                        ),
+                        {
+                            "uid": uid,
+                            "cid": cid,
+                            "cname": cname,
+                            "gpu_count": gpu_count,
+                            "started_at": now,
+                        },
+                    )
 
 
 def _migrate_gpu_modes_and_batch_jobs(bind=None):

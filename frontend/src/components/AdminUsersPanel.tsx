@@ -2,6 +2,8 @@ import { useId, useRef, useState } from "react";
 import type React from "react";
 import {
   ChevronDown,
+  Clock,
+  FolderKanban,
   HardDrive,
   Plus,
   Search,
@@ -10,6 +12,8 @@ import {
   Users,
 } from "lucide-react";
 import type { User, PendingUser } from "../pages/Admin";
+import type { UserGroup } from "../api/gpuHours";
+import { formatGpuHours } from "../api/gpuHours";
 import { fetcher } from "../api/client";
 import "./AdminUsersPanel.css";
 
@@ -50,6 +54,20 @@ export interface AdminUsersPanelProps {
   pendingError: string;
   onRetryUsers: () => void;
   onRetryPending: () => void;
+  userGroups: UserGroup[];
+  groupSaving: boolean;
+  onAssignUserGroup: (userId: number, groupId: number | null) => Promise<void>;
+  onBatchAssignGroup: (userIds: number[], groupId: number | null) => Promise<void>;
+  gpuHoursQuotaDrafts: Drafts;
+  setGpuHoursQuotaDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
+  gpuHoursQuotaSaving: number | null;
+  onSaveGpuHoursQuota: (id: number, reset?: boolean) => Promise<void>;
+  gpuHoursAdjustDrafts: Drafts;
+  setGpuHoursAdjustDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
+  gpuHoursAdjustReasonDrafts: Drafts;
+  setGpuHoursAdjustReasonDrafts: React.Dispatch<React.SetStateAction<Drafts>>;
+  gpuHoursAdjustSaving: number | null;
+  onAdjustGpuHours: (id: number) => Promise<void>;
 }
 
 const GIB = 1024 ** 3;
@@ -103,10 +121,11 @@ function contact(type?: string, value?: string) {
 
 function abnormalQuota(user: User) {
   return (
-    !user.quota_exempt &&
-    (!user.scan_complete ||
-      user.disk_quota_blocked ||
-      user.disk_usage_bytes > user.disk_quota_bytes)
+    (!user.quota_exempt &&
+      (!user.scan_complete ||
+        user.disk_quota_blocked ||
+        user.disk_usage_bytes > user.disk_quota_bytes)) ||
+    Boolean(!user.gpu_hours_exempt && user.gpu_hours_exhausted)
   );
 }
 
@@ -185,12 +204,28 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
     pendingError,
     onRetryUsers,
     onRetryPending,
+    userGroups,
+    groupSaving,
+    onAssignUserGroup,
+    onBatchAssignGroup,
+    gpuHoursQuotaDrafts,
+    setGpuHoursQuotaDrafts,
+    gpuHoursQuotaSaving,
+    onSaveGpuHoursQuota,
+    gpuHoursAdjustDrafts,
+    setGpuHoursAdjustDrafts,
+    gpuHoursAdjustReasonDrafts,
+    setGpuHoursAdjustReasonDrafts,
+    gpuHoursAdjustSaving,
+    onAdjustGpuHours,
   } = props;
   const id = useId();
   const [view, setView] = useState<"users" | "pending">("users");
   const [createOpen, setCreateOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
+  const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
+  const [batchGroupId, setBatchGroupId] = useState<string>("");
   const [approvalBusy, setApprovalBusy] = useState<number | null>(null);
   const approvalLock = useRef(false);
   const quotaLock = useRef(false);
@@ -202,11 +237,14 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
   const [eventErrors, setEventErrors] = useState<Record<number, string>>({});
   const quotaBusy =
     loading ||
+    groupSaving ||
     approvalBusy !== null ||
     localQuotaBusy ||
     quotaSaving !== null ||
     gpuQuotaSaving !== null ||
     memoryQuotaSaving !== null ||
+    gpuHoursQuotaSaving !== null ||
+    gpuHoursAdjustSaving !== null ||
     reputationSaving !== null ||
     eventBusy !== null ||
     quotaRefreshing !== null;
@@ -218,6 +256,7 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
       user.real_name,
       user.contact_type,
       user.contact_value,
+      user.group_name,
       String(user.id),
     ].some((value) => value?.toLocaleLowerCase().includes(search));
     return (
@@ -441,10 +480,66 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
           </div>
         </div>
         {!usersLoading && !usersError && (
-          <p className="admin-users-result" aria-live="polite">
-            显示 {visibleUsers.length} / {users.length} 位用户 ·
-            展开卡片管理配额
-          </p>
+          <div className="admin-users-batch-bar">
+            <p className="admin-users-result" aria-live="polite">
+              显示 {visibleUsers.length} / {users.length} 位用户 ·
+              展开卡片管理配额，或勾选多位用户批量设置用户组
+            </p>
+            <div className="admin-users-batch-controls">
+              <button
+                type="button"
+                className="admin-users-button"
+                disabled={quotaBusy || visibleUsers.length === 0}
+                onClick={() =>
+                  setSelectedUserIds((prev) =>
+                    Array.from(new Set([...prev, ...visibleUsers.map((u) => u.id)])),
+                  )
+                }
+              >
+                全选当前
+              </button>
+              {selectedUserIds.length > 0 && (
+                <button
+                  type="button"
+                  className="admin-users-button"
+                  disabled={quotaBusy}
+                  onClick={() => setSelectedUserIds([])}
+                >
+                  清空已选（{selectedUserIds.length}）
+                </button>
+              )}
+              <select
+                aria-label="选择目标用户组"
+                className="admin-users-group-select"
+                value={batchGroupId}
+                disabled={quotaBusy}
+                onChange={(e) => setBatchGroupId(e.target.value)}
+              >
+                <option value="">未分组（默认月配额）</option>
+                {userGroups.map((g) => (
+                  <option key={g.id} value={String(g.id)}>
+                    {g.name}（{g.monthly_gpu_hours} GPU时/月）
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="admin-users-button admin-users-button-primary"
+                disabled={quotaBusy || selectedUserIds.length === 0}
+                onClick={() => {
+                  const targetGroupId = batchGroupId === "" ? null : Number(batchGroupId);
+                  void onBatchAssignGroup(selectedUserIds, targetGroupId).then(() => {
+                    setSelectedUserIds([]);
+                  });
+                }}
+              >
+                <FolderKanban size={14} aria-hidden="true" />
+                {groupSaving
+                  ? "分配中…"
+                  : `批量设置用户组${selectedUserIds.length > 0 ? ` (${selectedUserIds.length})` : ""}`}
+              </button>
+            </div>
+          </div>
         )}
         {usersLoading && users.length > 0 && (
           <p className="admin-users-result" role="status">
@@ -484,6 +579,21 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                 <details className="admin-user-card" key={user.id}>
                   <summary className="admin-user-summary">
                     <div className="admin-user-summary-top">
+                      <input
+                        type="checkbox"
+                        className="admin-user-select-checkbox"
+                        aria-label={`选择用户 ${user.username}`}
+                        checked={selectedUserIds.includes(user.id)}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          e.stopPropagation();
+                          setSelectedUserIds((prev) =>
+                            prev.includes(user.id)
+                              ? prev.filter((uid) => uid !== user.id)
+                              : [...prev, user.id],
+                          );
+                        }}
+                      />
                       <span className="admin-user-avatar" aria-hidden="true">
                         {(user.display_name || user.real_name || user.username)
                           .slice(0, 1)
@@ -521,8 +631,32 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                       >
                         {quotaStatus(user)}
                       </span>
+                      <span className="admin-user-badge admin-user-badge-group">
+                        <FolderKanban size={12} aria-hidden="true" />
+                        {user.group_name || "默认组"}
+                        {user.monthly_gpu_hours_override != null ? " · 自定义" : ""}
+                      </span>
+                      {!user.gpu_hours_exempt && user.gpu_hours_exhausted && (
+                        <span className="admin-user-badge admin-user-badge-warning">
+                          GPU时已耗尽
+                        </span>
+                      )}
                     </div>
                     <div className="admin-user-resources">
+                      <span>
+                        <Clock size={14} aria-hidden="true" />
+                        本月 GPU时{" "}
+                        <b>
+                          {user.gpu_hours_exempt
+                            ? "管理员豁免"
+                            : `剩 ${formatGpuHours(user.gpu_hours_remaining ?? 0)}`}
+                        </b>
+                        {!user.gpu_hours_exempt && (
+                          <small>
+                            / {formatGpuHours(user.gpu_hours_total ?? user.gpu_hours_monthly_quota ?? 700)}
+                          </small>
+                        )}
+                      </span>
                       <span>
                         <HardDrive size={14} aria-hidden="true" />
                         磁盘 <b>{formatBytes(user.disk_usage_bytes)}</b>
@@ -564,6 +698,127 @@ export default function AdminUsersPanel(props: AdminUsersPanelProps) {
                         <dd>{formatDate(user.created_at)}</dd>
                       </div>
                     </dl>
+                    <section className="admin-user-quota">
+                      <h3>所属用户组与月 GPU 时配额</h3>
+                      <p className="admin-user-usage">
+                        {user.gpu_hours_exempt
+                          ? `管理员豁免（本月已用 ${formatGpuHours(user.gpu_hours_used ?? 0)} GPU时）`
+                          : `已用 ${formatGpuHours(user.gpu_hours_used ?? 0)} / 总计 ${formatGpuHours(user.gpu_hours_total ?? 700)} GPU时（基础 ${formatGpuHours(user.gpu_hours_monthly_quota ?? 700)}${user.monthly_gpu_hours_override != null ? "[个人自定义]" : ""} + 奖励/调整 ${formatGpuHours(user.gpu_hours_bonus ?? 0)} · 剩余 ${formatGpuHours(user.gpu_hours_remaining ?? 0)}）`}
+                      </p>
+                      <label className="admin-users-field" htmlFor={`${id}-group-${user.id}`}>
+                        所属用户组
+                        <select
+                          id={`${id}-group-${user.id}`}
+                          className="admin-users-group-select"
+                          value={user.group_id != null ? String(user.group_id) : ""}
+                          disabled={quotaBusy}
+                          onChange={(e) => {
+                            const val = e.target.value === "" ? null : Number(e.target.value);
+                            void onAssignUserGroup(user.id, val);
+                          }}
+                        >
+                          <option value="">未分组（使用系统默认月配额）</option>
+                          {userGroups.map((g) => (
+                            <option key={g.id} value={String(g.id)}>
+                              {g.name}（{g.monthly_gpu_hours} GPU时/月）
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <div className="admin-user-gpu-hours-edit">
+                        <label className="admin-users-field" htmlFor={`${id}-gh-override-${user.id}`}>
+                          个人月 GPU 时基础配额（留空则跟随用户组/默认）
+                          <input
+                            id={`${id}-gh-override-${user.id}`}
+                            type="number"
+                            min={0}
+                            max={1000000}
+                            step={1}
+                            placeholder={`当前跟随：${user.group_name || "默认配额"}`}
+                            value={gpuHoursQuotaDrafts[user.id] ?? (user.monthly_gpu_hours_override != null ? String(user.monthly_gpu_hours_override) : "")}
+                            disabled={quotaBusy}
+                            onChange={(e) =>
+                              setGpuHoursQuotaDrafts((current) => ({
+                                ...current,
+                                [user.id]: e.target.value,
+                              }))
+                            }
+                          />
+                        </label>
+                        <div className="admin-user-actions">
+                          <button
+                            type="button"
+                            className="admin-users-button"
+                            disabled={quotaBusy}
+                            onClick={() => void runQuota((uid) => onSaveGpuHoursQuota(uid, false), user.id)}
+                          >
+                            {gpuHoursQuotaSaving === user.id ? "保存中…" : "保存月配额"}
+                          </button>
+                          {user.monthly_gpu_hours_override != null && (
+                            <button
+                              type="button"
+                              className="admin-users-button"
+                              disabled={quotaBusy}
+                              onClick={() => void runQuota((uid) => onSaveGpuHoursQuota(uid, true), user.id)}
+                            >
+                              恢复跟随组/默认
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="admin-user-gpu-hours-edit">
+                        <div className="admin-user-gpu-hours-adjust-row">
+                          <label className="admin-users-field" htmlFor={`${id}-gh-adjust-${user.id}`}>
+                            本月临时增减（GPU时，正数增加 / 负数扣减）
+                            <input
+                              id={`${id}-gh-adjust-${user.id}`}
+                              type="number"
+                              min={-1000000}
+                              max={1000000}
+                              step={1}
+                              placeholder="例如：50 或 -20"
+                              value={gpuHoursAdjustDrafts[user.id] ?? ""}
+                              disabled={quotaBusy}
+                              onChange={(e) =>
+                                setGpuHoursAdjustDrafts((current) => ({
+                                  ...current,
+                                  [user.id]: e.target.value,
+                                }))
+                              }
+                            />
+                          </label>
+                          <label className="admin-users-field" htmlFor={`${id}-gh-reason-${user.id}`}>
+                            调整原因（可选）
+                            <input
+                              id={`${id}-gh-reason-${user.id}`}
+                              type="text"
+                              maxLength={200}
+                              placeholder="例如：论文截稿临时加量"
+                              value={gpuHoursAdjustReasonDrafts[user.id] ?? ""}
+                              disabled={quotaBusy}
+                              onChange={(e) =>
+                                setGpuHoursAdjustReasonDrafts((current) => ({
+                                  ...current,
+                                  [user.id]: e.target.value,
+                                }))
+                              }
+                            />
+                          </label>
+                        </div>
+                        <div className="admin-user-actions">
+                          <button
+                            type="button"
+                            className="admin-users-button"
+                            disabled={quotaBusy || !(gpuHoursAdjustDrafts[user.id] ?? "").trim()}
+                            onClick={() => void runQuota(onAdjustGpuHours, user.id)}
+                          >
+                            {gpuHoursAdjustSaving === user.id ? "调整中…" : "应用本月增减"}
+                          </button>
+                        </div>
+                      </div>
+                    </section>
                     <section
                       className="admin-user-quota"
                       aria-labelledby={`${diskId}-heading`}

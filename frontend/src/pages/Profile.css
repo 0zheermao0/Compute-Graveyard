@@ -79,6 +79,185 @@
   color: var(--text-secondary);
   font-size: 0.7rem;
 }
+.profile-group-pill {
+  margin-top: 0.4rem;
+  padding: 0.14rem 0.65rem;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  border-radius: var(--radius-full);
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+.profile-gpu-heading {
+  flex-wrap: wrap;
+}
+.profile-gpu-head-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.profile-gpu-hero {
+  padding: 1.15rem 1.25rem;
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  border-radius: var(--radius-md);
+  background: rgba(16, 185, 129, 0.055);
+  margin-bottom: 1rem;
+}
+.profile-gpu-hero.exhausted {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: rgba(239, 68, 68, 0.08);
+}
+.profile-gpu-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+.profile-gpu-group-label {
+  display: block;
+  font-size: 0.78rem;
+  color: #6ee7b7;
+  margin-bottom: 0.25rem;
+}
+.profile-gpu-main-number {
+  font-size: 1.45rem;
+  font-weight: 800;
+  color: var(--text);
+}
+.profile-gpu-main-number small {
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.profile-gpu-reset-badge {
+  padding: 0.22rem 0.65rem;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--glass-border-light);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  font-size: 0.74rem;
+}
+.profile-gpu-meter {
+  height: 7px;
+  margin-top: 0.85rem;
+  border-radius: var(--radius-full);
+  background: rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+}
+.profile-gpu-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: #34d399;
+  transition: width 0.3s ease;
+}
+.profile-gpu-hero.exhausted .profile-gpu-meter > span {
+  background: #f87171;
+}
+.profile-gpu-exhausted-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.82rem;
+  color: #fca5a5;
+}
+.profile-gpu-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1.35rem;
+}
+.profile-gpu-stat-card {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--glass-border-light);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+}
+.profile-gpu-stat-card span {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-bottom: 0.3rem;
+}
+.profile-gpu-stat-card strong {
+  font-size: 1rem;
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+.profile-gpu-ledger-block {
+  margin-top: 1.25rem;
+}
+.profile-gpu-ledger-block h4 {
+  margin: 0 0 0.7rem;
+  font-size: 0.92rem;
+  color: var(--text);
+}
+.profile-gpu-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--glass-border-light);
+  border-radius: var(--radius-md);
+}
+.profile-gpu-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+.profile-gpu-table th,
+.profile-gpu-table td {
+  padding: 0.62rem 0.75rem;
+  text-align: left;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.profile-gpu-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.025);
+}
+.profile-gpu-table tr:last-child td {
+  border-bottom: none;
+}
+.profile-gpu-table td.mono {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+.profile-gpu-table td.positive {
+  color: #6ee7b7;
+  font-weight: 700;
+}
+.profile-gpu-table td.negative {
+  color: #fca5a5;
+  font-weight: 700;
+}
+.profile-reward-tag {
+  display: inline-block;
+  padding: 0.14rem 0.5rem;
+  border-radius: var(--radius-full);
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  background: rgba(16, 185, 129, 0.1);
+  color: #6ee7b7;
+}
+.profile-reward-tag.batch_job_reward {
+  border-color: rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.1);
+  color: #7dd3fc;
+}
+.profile-reward-tag.admin_adjust {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+}
+.profile-running-pill {
+  display: inline-block;
+  padding: 0.12rem 0.5rem;
+  border-radius: var(--radius-full);
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  font-size: 0.72rem;
+}
 .profile-nav {
   display: flex;
   flex-direction: column;

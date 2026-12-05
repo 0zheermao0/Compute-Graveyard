@@ -1,4 +1,5 @@
 import { useState, useEffect, FormEvent } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   UserRound,
   ShieldCheck,
@@ -7,8 +8,19 @@ import {
   Copy,
   Plus,
   Terminal,
+  Clock,
+  Sparkles,
+  CheckCircle2,
+  RefreshCw,
 } from "lucide-react";
 import { fetcher } from "../api/client";
+import {
+  fetchMyGpuHours,
+  formatGpuHours,
+  gpuHoursUsagePercent,
+  performDailyCheckin,
+  type GpuHoursSummary,
+} from "../api/gpuHours";
 import { useAuth } from "../hooks/useAuth";
 import PasskeyManager from "../components/PasskeyManager";
 import "./Profile.css";
@@ -25,10 +37,24 @@ type CreatedToken = PersonalToken & { token: string };
 
 export default function Profile() {
   const { user, refresh } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
 
+  const initialTab = searchParams.get("tab");
   const [activeModule, setActiveModule] = useState<
-    "personal" | "security" | "api"
-  >("personal");
+    "personal" | "gpu-hours" | "security" | "api"
+  >(
+    initialTab === "gpu-hours" || initialTab === "security" || initialTab === "api"
+      ? initialTab
+      : "personal",
+  );
+  const [gpuHours, setGpuHours] = useState<GpuHoursSummary | null>(null);
+  const [gpuHoursLoading, setGpuHoursLoading] = useState(true);
+  const [gpuHoursError, setGpuHoursError] = useState("");
+  const [checkinBusy, setCheckinBusy] = useState(false);
+  const [checkinMessage, setCheckinMessage] = useState<{
+    type: "ok" | "err";
+    text: string;
+  } | null>(null);
   const [tokensLoading, setTokensLoading] = useState(true);
   const [tokensError, setTokensError] = useState("");
   const [tokenReload, setTokenReload] = useState(0);
@@ -63,6 +89,52 @@ export default function Profile() {
     type: "ok" | "err";
     text: string;
   } | null>(null);
+
+  const loadGpuHours = async () => {
+    setGpuHoursLoading(true);
+    setGpuHoursError("");
+    try {
+      const summary = await fetchMyGpuHours(true);
+      setGpuHours(summary);
+    } catch (err) {
+      setGpuHoursError(err instanceof Error ? err.message : "加载 GPU 时配额失败");
+    } finally {
+      setGpuHoursLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!user) return;
+    void loadGpuHours();
+  }, [user?.id]);
+
+  useEffect(() => {
+    const tab = searchParams.get("tab");
+    if (tab === "gpu-hours" || tab === "security" || tab === "api" || tab === "personal") {
+      setActiveModule(tab);
+    }
+  }, [searchParams]);
+
+  const handleProfileCheckin = async () => {
+    if (checkinBusy || gpuHours?.checked_in_today) return;
+    setCheckinBusy(true);
+    setCheckinMessage(null);
+    try {
+      const res = await performDailyCheckin();
+      setCheckinMessage({
+        type: "ok",
+        text: `签到成功！随机获得 +${res.awarded_hours} GPU时，本月剩余 ${formatGpuHours(res.summary.remaining_hours)} GPU时`,
+      });
+      await loadGpuHours();
+    } catch (err) {
+      setCheckinMessage({
+        type: "err",
+        text: err instanceof Error ? err.message : "签到失败，请稍后重试",
+      });
+    } finally {
+      setCheckinBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -260,6 +332,12 @@ export default function Profile() {
       icon: UserRound,
     },
     {
+      id: "gpu-hours",
+      title: "GPU 时配额",
+      description: "月度配额、签到与明细",
+      icon: Clock,
+    },
+    {
       id: "security",
       title: "账户安全",
       description: "密码与 Passkey",
@@ -300,6 +378,11 @@ export default function Profile() {
             <span className="profile-role">
               {user.role === "admin" ? "管理员" : "用户"}
             </span>
+            {gpuHours && (
+              <span className="profile-group-pill">
+                {gpuHours.group_name || "默认配额组"}
+              </span>
+            )}
           </div>
           <nav className="profile-nav" aria-label="个人中心模块">
             {modules.map(({ id, title, description, icon: Icon }) => (
@@ -309,7 +392,10 @@ export default function Profile() {
                 className={activeModule === id ? "active" : ""}
                 aria-pressed={activeModule === id}
                 aria-controls={`profile-${id}`}
-                onClick={() => setActiveModule(id)}
+                onClick={() => {
+                  setActiveModule(id);
+                  setSearchParams(id === "personal" ? {} : { tab: id }, { replace: true });
+                }}
               >
                 <Icon size={19} aria-hidden="true" />
                 <span>
@@ -430,6 +516,237 @@ export default function Profile() {
                   </button>
                 </div>
               </form>
+            </section>
+          </div>
+
+          <div id="profile-gpu-hours" hidden={activeModule !== "gpu-hours"}>
+            <section className="profile-section profile-gpu-section">
+              <div className="profile-card-heading profile-gpu-heading">
+                <Clock size={19} aria-hidden="true" />
+                <div>
+                  <h3>本月 GPU 时配额{gpuHours ? ` · ${gpuHours.month_key}` : ""}</h3>
+                  <p>
+                    仅 SSH 式 GPU 容器按「GPU 卡数 × 实际运行时长」消耗；自然月 1 日 00:00 自动刷新。
+                  </p>
+                </div>
+                <div className="profile-gpu-head-actions">
+                  <button
+                    type="button"
+                    className="btn btn-frosted btn-sm"
+                    disabled={gpuHoursLoading}
+                    onClick={() => void loadGpuHours()}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                    刷新
+                  </button>
+                  {gpuHours && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${gpuHours.checked_in_today ? "btn-frosted" : "btn-primary"}`}
+                      disabled={checkinBusy || gpuHours.checked_in_today}
+                      onClick={() => void handleProfileCheckin()}
+                    >
+                      {gpuHours.checked_in_today ? (
+                        <>
+                          <CheckCircle2 size={14} aria-hidden="true" />
+                          今日已签到 (+{gpuHours.today_checkin_hours ?? 0})
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles size={14} aria-hidden="true" />
+                          {checkinBusy
+                            ? "签到中…"
+                            : `每日签到 (${gpuHours.checkin_min_hours}~${gpuHours.checkin_max_hours}h)`}
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="profile-form">
+                {checkinMessage && (
+                  <div
+                    className={`profile-message ${checkinMessage.type}`}
+                    role={checkinMessage.type === "err" ? "alert" : "status"}
+                  >
+                    {checkinMessage.text}
+                  </div>
+                )}
+
+                {gpuHoursLoading && !gpuHours && (
+                  <p className="profile-hint" role="status">
+                    正在加载本月 GPU 时配额…
+                  </p>
+                )}
+
+                {gpuHoursError && (
+                  <div className="profile-message err" role="alert">
+                    {gpuHoursError}
+                  </div>
+                )}
+
+                {gpuHours && (
+                  <>
+                    <div className={`profile-gpu-hero ${gpuHours.exhausted ? "exhausted" : ""}`}>
+                      <div className="profile-gpu-hero-top">
+                        <div>
+                          <span className="profile-gpu-group-label">
+                            {gpuHours.quota_source === "custom"
+                              ? `个人自定义月配额${gpuHours.group_name ? `（原用户组：${gpuHours.group_name}）` : ""}`
+                              : `所属用户组：${gpuHours.group_name || "默认配额"}`}
+                          </span>
+                          <div className="profile-gpu-main-number">
+                            {gpuHours.exempt
+                              ? "管理员豁免"
+                              : `剩余 ${formatGpuHours(gpuHours.remaining_hours)} GPU时`}
+                            {!gpuHours.exempt && (
+                              <small> / 总计 {formatGpuHours(gpuHours.total_quota_hours)} GPU时</small>
+                            )}
+                          </div>
+                        </div>
+                        <span className="profile-gpu-reset-badge">
+                          下次刷新：{new Date(gpuHours.next_reset_at).toLocaleDateString("zh-CN")} 00:00
+                        </span>
+                      </div>
+                      {!gpuHours.exempt && (
+                        <div className="profile-gpu-meter">
+                          <span style={{ width: `${gpuHoursUsagePercent(gpuHours)}%` }} />
+                        </div>
+                      )}
+                      {gpuHours.exhausted && (
+                        <p className="profile-gpu-exhausted-note" role="alert">
+                          本月 GPU 时配额已耗尽，已暂停新申请 GPU 容器、合并 GPU 及 GPU 续租。可通过每日签到或完成排队式 GPU 任务获取额外配额（纯 CPU 容器不受影响）。
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="profile-gpu-stats-grid">
+                      <div className="profile-gpu-stat-card">
+                        <span>月基础配额</span>
+                        <strong>{formatGpuHours(gpuHours.base_quota_hours)} GPU时</strong>
+                      </div>
+                      <div className="profile-gpu-stat-card">
+                        <span>每日签到累计</span>
+                        <strong>+{formatGpuHours(gpuHours.checkin_bonus_hours)} GPU时</strong>
+                      </div>
+                      <div className="profile-gpu-stat-card">
+                        <span>排队任务奖励</span>
+                        <strong>+{formatGpuHours(gpuHours.batch_reward_hours)} GPU时</strong>
+                      </div>
+                      {(gpuHours.admin_adjust_hours ?? 0) !== 0 && (
+                        <div className="profile-gpu-stat-card">
+                          <span>管理员本月调整</span>
+                          <strong>
+                            {(gpuHours.admin_adjust_hours ?? 0) > 0 ? "+" : ""}
+                            {formatGpuHours(gpuHours.admin_adjust_hours ?? 0)} GPU时
+                          </strong>
+                        </div>
+                      )}
+                      <div className="profile-gpu-stat-card">
+                        <span>本月已消耗</span>
+                        <strong>{formatGpuHours(gpuHours.used_hours)} GPU时</strong>
+                      </div>
+                      <div className="profile-gpu-stat-card">
+                        <span>当前计费速率</span>
+                        <strong>
+                          {gpuHours.active_gpu_count > 0
+                            ? `${gpuHours.active_gpu_count} GPU时/h`
+                            : "0（无运行中 GPU）"}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <div className="profile-gpu-ledger-block">
+                      <h4>本月配额获取记录</h4>
+                      {!gpuHours.recent_rewards || gpuHours.recent_rewards.length === 0 ? (
+                        <p className="profile-hint">本月暂无签到或排队任务奖励记录。</p>
+                      ) : (
+                        <div className="profile-gpu-table-wrap">
+                          <table className="profile-gpu-table">
+                            <thead>
+                              <tr>
+                                <th>时间</th>
+                                <th>来源</th>
+                                <th>说明</th>
+                                <th>获得配额</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {gpuHours.recent_rewards.map((item) => (
+                                <tr key={item.id}>
+                                  <td className="mono">
+                                    {item.created_at
+                                      ? new Date(item.created_at).toLocaleString("zh-CN")
+                                      : item.reward_date}
+                                  </td>
+                                  <td>
+                                    <span className={`profile-reward-tag ${item.source}`}>
+                                      {item.source === "daily_checkin"
+                                        ? "每日签到"
+                                        : item.source === "batch_job_reward"
+                                          ? "排队任务奖励"
+                                          : item.source === "admin_adjust"
+                                            ? "管理员调整"
+                                            : item.source}
+                                    </span>
+                                  </td>
+                                  <td>{item.reason}</td>
+                                  <td className={`mono ${item.amount_hours >= 0 ? "positive" : "negative"}`}>
+                                    {item.amount_hours >= 0 ? `+${item.amount_hours}` : item.amount_hours} GPU时
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="profile-gpu-ledger-block">
+                      <h4>本月 SSH GPU 容器消耗明细</h4>
+                      {!gpuHours.recent_usage_segments || gpuHours.recent_usage_segments.length === 0 ? (
+                        <p className="profile-hint">本月暂无 SSH GPU 容器使用记录。</p>
+                      ) : (
+                        <div className="profile-gpu-table-wrap">
+                          <table className="profile-gpu-table">
+                            <thead>
+                              <tr>
+                                <th>容器</th>
+                                <th>GPU 卡数</th>
+                                <th>开始计费</th>
+                                <th>结束计费</th>
+                                <th>本月消耗</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {gpuHours.recent_usage_segments.map((seg) => (
+                                <tr key={seg.id}>
+                                  <td className="mono">{seg.container_name || `#${seg.container_id ?? seg.id}`}</td>
+                                  <td className="mono">{seg.gpu_count} 卡</td>
+                                  <td className="mono">
+                                    {seg.started_at ? new Date(seg.started_at).toLocaleString("zh-CN") : "—"}
+                                  </td>
+                                  <td className="mono">
+                                    {seg.running ? (
+                                      <span className="profile-running-pill">运行计费中</span>
+                                    ) : seg.ended_at ? (
+                                      new Date(seg.ended_at).toLocaleString("zh-CN")
+                                    ) : (
+                                      "—"
+                                    )}
+                                  </td>
+                                  <td className="mono">{formatGpuHours(seg.month_gpu_hours)} GPU时</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
             </section>
           </div>
 

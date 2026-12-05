@@ -2,10 +2,10 @@
 import json
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 
 from app.auth import get_current_admin
 from app.database import get_db
@@ -13,8 +13,11 @@ from app.database_models import (
     BatchJobModel,
     ComputeNodeModel,
     ContainerModel,
+    GpuHourRewardModel,
+    GpuHourUsageSegmentModel,
     GpuModeModel,
     LeaseRecordModel,
+    UserGroupModel,
     UserModel,
     UserNotificationModel,
 )
@@ -43,16 +46,28 @@ from app.share_lifecycle import reject_shares_for_exit, synchronized_occupancy_e
 from app.settings_service import SettingsValues, load_settings, save_settings
 from app.config import (
     DEFAULT_BATCH_ALLOWED_IMAGES,
+    DEFAULT_BATCH_JOB_REWARD_DAILY_LIMIT,
+    DEFAULT_BATCH_JOB_REWARD_GPU_HOURS,
+    DEFAULT_BATCH_JOB_REWARD_MIN_RUNTIME_SECONDS,
     DEFAULT_BATCH_MAX_QUEUED_JOBS_PER_USER,
     DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER,
     DEFAULT_BATCH_MAX_TIMEOUT_HOURS,
     DEFAULT_BATCH_MEM_GB_PER_GPU,
     DEFAULT_BATCH_TIMEOUT_HOURS,
+    DEFAULT_DAILY_CHECKIN_MAX_GPU_HOURS,
+    DEFAULT_DAILY_CHECKIN_MIN_GPU_HOURS,
     DEFAULT_DISK_QUOTA_BYTES,
+    DEFAULT_MONTHLY_GPU_HOURS,
     MAX_CONTAINER_MEMORY_GB,
     MAX_REPUTATION_SCORE,
     NODE_ID,
     NODE_ROLE,
+)
+from app.gpu_hours_service import (
+    adjust_user_gpu_hours,
+    batch_user_gpu_hours_summaries,
+    close_container_gpu_segment,
+    get_user_gpu_hours_summary,
 )
 from app.node_service import aggregate_inventories, inventory_for_node, node_response, normalize_public_host, stop_on_node
 from app.remote_agent import RemoteAgentClient, RemoteAgentError, normalize_agent_base_url
@@ -358,9 +373,11 @@ def create_user(req: UserCreate, admin=Depends(get_current_admin), db=Depends(ge
 @router.get("/users", response_model=list)
 def list_users(admin=Depends(get_current_admin), db=Depends(get_db)):
     users = db.query(UserModel).all()
+    gpu_hours_map = batch_user_gpu_hours_summaries(db, users)
     result = []
     for u in users:
         quota = quota_status(u)
+        gh = gpu_hours_map.get(u.id, {})
         result.append({
             "id": u.id,
             "username": u.username,
@@ -388,6 +405,18 @@ def list_users(admin=Depends(get_current_admin), db=Depends(get_db)):
             "disk_quota_over_since": quota.exceeded_since,
             "over_quota": quota.over_quota,
             "quota_exempt": quota.exempt,
+            "group_id": gh.get("group_id"),
+            "group_name": gh.get("group_name"),
+            "monthly_gpu_hours_override": gh.get("monthly_gpu_hours_override"),
+            "gpu_hours_quota_source": gh.get("gpu_hours_quota_source", "default"),
+            "gpu_hours_monthly_quota": gh.get("gpu_hours_monthly_quota", DEFAULT_MONTHLY_GPU_HOURS),
+            "gpu_hours_bonus": gh.get("gpu_hours_bonus", 0.0),
+            "gpu_hours_total": gh.get("gpu_hours_total", DEFAULT_MONTHLY_GPU_HOURS),
+            "gpu_hours_used": gh.get("gpu_hours_used", 0.0),
+            "gpu_hours_remaining": gh.get("gpu_hours_remaining", DEFAULT_MONTHLY_GPU_HOURS),
+            "gpu_hours_exhausted": gh.get("gpu_hours_exhausted", False),
+            "gpu_hours_exempt": gh.get("gpu_hours_exempt", u.role == "admin"),
+            "gpu_hours_active_gpus": gh.get("gpu_hours_active_gpus", 0),
         })
     return result
 
@@ -572,11 +601,289 @@ def delete_user(user_id: int, admin=Depends(get_current_admin), db=Depends(get_d
     db.query(BatchJobModel).filter(BatchJobModel.user_id == user_id).delete(synchronize_session=False)
 
     from app.database_models import ReputationEventModel
+    db.query(GpuHourUsageSegmentModel).filter(GpuHourUsageSegmentModel.user_id == user_id).delete(synchronize_session=False)
+    db.query(GpuHourRewardModel).filter(GpuHourRewardModel.user_id == user_id).delete(synchronize_session=False)
     db.query(ReputationEventModel).filter(ReputationEventModel.user_id == user_id).delete(synchronize_session=False)
     db.query(UserNotificationModel).filter(UserNotificationModel.user_id == user_id).delete(synchronize_session=False)
     db.delete(u)
     db.commit()
     return {"message": "用户及其关联资源已成功删除"}
+
+
+# ---- 用户组管理 ----
+
+class UserGroupCreate(BaseModel):
+    name: str
+    monthly_gpu_hours: StrictInt
+    description: str = ""
+    user_ids: list[int] = Field(default_factory=list)
+
+
+class UserGroupUpdate(BaseModel):
+    name: Optional[str] = None
+    monthly_gpu_hours: Optional[StrictInt] = None
+    description: Optional[str] = None
+
+
+class UserGroupMembersUpdate(BaseModel):
+    user_ids: list[int] = Field(default_factory=list)
+    mode: Literal["replace", "add"] = "replace"
+
+
+class UserGroupAssign(BaseModel):
+    group_id: Optional[int] = None
+
+
+class BatchUserGroupAssign(BaseModel):
+    user_ids: list[int] = Field(default_factory=list)
+    group_id: Optional[int] = None
+
+
+def _validate_group_name(raw_name: str) -> str:
+    name = (raw_name or "").strip()
+    if not name or len(name) > 64:
+        raise HTTPException(status_code=400, detail="用户组名称长度须为 1~64 个字符")
+    return name
+
+
+def _validate_group_hours(hours: int) -> int:
+    if type(hours) is not int or not 0 <= hours <= 1_000_000:
+        raise HTTPException(status_code=400, detail="月 GPU 时配额必须为 0~1000000 之间的整数")
+    return hours
+
+
+def _serialize_user_group(db, group: UserGroupModel) -> dict:
+    member_ids = [
+        uid
+        for (uid,) in db.query(UserModel.id)
+        .filter(UserModel.group_id == group.id)
+        .order_by(UserModel.id.asc())
+        .all()
+    ]
+    return {
+        "id": group.id,
+        "name": group.name,
+        "description": group.description or "",
+        "monthly_gpu_hours": int(group.monthly_gpu_hours),
+        "member_count": len(member_ids),
+        "member_ids": member_ids,
+        "created_at": group.created_at,
+        "updated_at": group.updated_at,
+    }
+
+
+def _validate_user_ids_exist(db, raw_user_ids: list[int]) -> list[int]:
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for uid in raw_user_ids:
+        if type(uid) is not int or uid <= 0:
+            raise HTTPException(status_code=400, detail="用户 ID 格式无效")
+        if uid not in seen:
+            seen.add(uid)
+            unique_ids.append(uid)
+    if not unique_ids:
+        return []
+    existing_ids = {
+        uid for (uid,) in db.query(UserModel.id).filter(UserModel.id.in_(unique_ids)).all()
+    }
+    missing = [uid for uid in unique_ids if uid not in existing_ids]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"用户不存在: {missing}")
+    return unique_ids
+
+
+@router.get("/user-groups", response_model=list)
+def list_user_groups(admin=Depends(get_current_admin), db=Depends(get_db)):
+    groups = db.query(UserGroupModel).order_by(UserGroupModel.id.asc()).all()
+    members_by_group: dict[int, list[int]] = {}
+    for uid, gid in (
+        db.query(UserModel.id, UserModel.group_id)
+        .filter(UserModel.group_id.isnot(None))
+        .order_by(UserModel.id.asc())
+        .all()
+    ):
+        members_by_group.setdefault(gid, []).append(uid)
+    return [
+        {
+            "id": g.id,
+            "name": g.name,
+            "description": g.description or "",
+            "monthly_gpu_hours": int(g.monthly_gpu_hours),
+            "member_count": len(members_by_group.get(g.id, [])),
+            "member_ids": members_by_group.get(g.id, []),
+            "created_at": g.created_at,
+            "updated_at": g.updated_at,
+        }
+        for g in groups
+    ]
+
+
+@router.post("/user-groups", status_code=201)
+def create_user_group(req: UserGroupCreate, admin=Depends(get_current_admin), db=Depends(get_db)):
+    name = _validate_group_name(req.name)
+    hours = _validate_group_hours(req.monthly_gpu_hours)
+    description = (req.description or "").strip()[:512]
+    if db.query(UserGroupModel).filter(UserGroupModel.name == name).first():
+        raise HTTPException(status_code=400, detail=f"用户组「{name}」已存在")
+    member_ids = _validate_user_ids_exist(db, req.user_ids)
+    group = UserGroupModel(name=name, description=description, monthly_gpu_hours=hours)
+    db.add(group)
+    db.flush()
+    if member_ids:
+        db.query(UserModel).filter(UserModel.id.in_(member_ids)).update(
+            {UserModel.group_id: group.id},
+            synchronize_session=False,
+        )
+    db.commit()
+    db.refresh(group)
+    return _serialize_user_group(db, group)
+
+
+@router.put("/user-groups/{group_id}")
+def update_user_group(group_id: int, req: UserGroupUpdate, admin=Depends(get_current_admin), db=Depends(get_db)):
+    group = db.get(UserGroupModel, group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="用户组不存在")
+    if req.name is not None:
+        name = _validate_group_name(req.name)
+        conflict = (
+            db.query(UserGroupModel)
+            .filter(UserGroupModel.name == name, UserGroupModel.id != group_id)
+            .first()
+        )
+        if conflict:
+            raise HTTPException(status_code=400, detail=f"用户组「{name}」已存在")
+        group.name = name
+    if req.monthly_gpu_hours is not None:
+        group.monthly_gpu_hours = _validate_group_hours(req.monthly_gpu_hours)
+    if req.description is not None:
+        group.description = (req.description or "").strip()[:512]
+    db.commit()
+    db.refresh(group)
+    return _serialize_user_group(db, group)
+
+
+@router.delete("/user-groups/{group_id}")
+def delete_user_group(group_id: int, admin=Depends(get_current_admin), db=Depends(get_db)):
+    group = db.get(UserGroupModel, group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="用户组不存在")
+    unassigned = (
+        db.query(UserModel)
+        .filter(UserModel.group_id == group_id)
+        .update({UserModel.group_id: None}, synchronize_session=False)
+    )
+    db.delete(group)
+    db.commit()
+    return {"message": "用户组已删除", "unassigned_count": int(unassigned or 0)}
+
+
+@router.put("/user-groups/{group_id}/members")
+def update_user_group_members(
+    group_id: int,
+    req: UserGroupMembersUpdate,
+    admin=Depends(get_current_admin),
+    db=Depends(get_db),
+):
+    group = db.get(UserGroupModel, group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="用户组不存在")
+    member_ids = _validate_user_ids_exist(db, req.user_ids)
+    if req.mode == "replace":
+        clear_query = db.query(UserModel).filter(UserModel.group_id == group_id)
+        if member_ids:
+            clear_query = clear_query.filter(~UserModel.id.in_(member_ids))
+        clear_query.update({UserModel.group_id: None}, synchronize_session=False)
+    if member_ids:
+        db.query(UserModel).filter(UserModel.id.in_(member_ids)).update(
+            {UserModel.group_id: group_id},
+            synchronize_session=False,
+        )
+    db.commit()
+    db.refresh(group)
+    return _serialize_user_group(db, group)
+
+
+@router.put("/users/{user_id}/group")
+def assign_user_group(user_id: int, req: UserGroupAssign, admin=Depends(get_current_admin), db=Depends(get_db)):
+    user = _find_quota_user(user_id, db)
+    group = None
+    if req.group_id is not None:
+        group = db.get(UserGroupModel, req.group_id)
+        if not group:
+            raise HTTPException(status_code=404, detail="用户组不存在")
+    user.group_id = group.id if group else None
+    db.commit()
+    return {
+        "user_id": user.id,
+        "group_id": user.group_id,
+        "group_name": group.name if group else None,
+    }
+
+
+class UserGpuHoursQuotaUpdate(BaseModel):
+    monthly_gpu_hours_override: Optional[StrictInt] = None
+
+
+class UserGpuHoursAdjust(BaseModel):
+    delta_hours: StrictInt
+    reason: str = ""
+
+
+@router.put("/users/{user_id}/gpu-hours-quota")
+def update_user_gpu_hours_quota(
+    user_id: int,
+    req: UserGpuHoursQuotaUpdate,
+    admin=Depends(get_current_admin),
+    db=Depends(get_db),
+):
+    user = _find_quota_user(user_id, db)
+    value = req.monthly_gpu_hours_override
+    if value is not None and (type(value) is not int or not 0 <= value <= 1_000_000):
+        raise HTTPException(status_code=400, detail="月 GPU 时配额必须为 0~1000000 之间的整数，或设为 null 恢复跟随用户组/默认配额")
+    user.monthly_gpu_hours_override = value
+    db.commit()
+    db.refresh(user)
+    summary = get_user_gpu_hours_summary(db, user)
+    return {
+        "user_id": user.id,
+        "monthly_gpu_hours_override": user.monthly_gpu_hours_override,
+        "summary": summary,
+    }
+
+
+@router.post("/users/{user_id}/gpu-hours-adjust")
+def adjust_user_gpu_hours_endpoint(
+    user_id: int,
+    req: UserGpuHoursAdjust,
+    admin=Depends(get_current_admin),
+    db=Depends(get_db),
+):
+    user = _find_quota_user(user_id, db)
+    return adjust_user_gpu_hours(db, user, req.delta_hours, reason=req.reason)
+
+
+@router.post("/users/batch-group")
+def batch_assign_user_group(req: BatchUserGroupAssign, admin=Depends(get_current_admin), db=Depends(get_db)):
+    member_ids = _validate_user_ids_exist(db, req.user_ids)
+    if not member_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个用户")
+    group = None
+    if req.group_id is not None:
+        group = db.get(UserGroupModel, req.group_id)
+        if not group:
+            raise HTTPException(status_code=404, detail="用户组不存在")
+    updated = (
+        db.query(UserModel)
+        .filter(UserModel.id.in_(member_ids))
+        .update({UserModel.group_id: group.id if group else None}, synchronize_session=False)
+    )
+    db.commit()
+    return {
+        "updated_count": int(updated or 0),
+        "group_id": group.id if group else None,
+        "group_name": group.name if group else None,
+    }
 
 
 @router.post("/containers/{container_id}/force-stop")
@@ -593,6 +900,7 @@ def force_stop(container_id: int, admin=Depends(get_current_admin), db=Depends(g
         from datetime import datetime
         c.stopped_at = datetime.now()
         reject_shares_for_exit(db, c, now=c.stopped_at)
+        close_container_gpu_segment(db, c.id, ended_at=c.stopped_at)
         db.commit()
         return {"message": "已强制停止"}
     raise HTTPException(status_code=500, detail="停止失败")
@@ -646,9 +954,6 @@ def get_settings(admin=Depends(get_current_admin), db=Depends(get_db)):
         return load_settings(db)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=f"系统设置无效: {exc}") from exc
-
-
-from pydantic import StrictInt
 
 
 class ReputationScoreUpdate(BaseModel):
@@ -709,6 +1014,12 @@ class SettingsUpdate(BaseModel):
     batch_max_running_jobs_per_user: StrictInt = DEFAULT_BATCH_MAX_RUNNING_JOBS_PER_USER
     batch_mem_gb_per_gpu: StrictInt = DEFAULT_BATCH_MEM_GB_PER_GPU
     batch_allowed_images: str = DEFAULT_BATCH_ALLOWED_IMAGES
+    default_monthly_gpu_hours: StrictInt = DEFAULT_MONTHLY_GPU_HOURS
+    batch_job_reward_gpu_hours: StrictInt = DEFAULT_BATCH_JOB_REWARD_GPU_HOURS
+    batch_job_reward_min_runtime_seconds: StrictInt = DEFAULT_BATCH_JOB_REWARD_MIN_RUNTIME_SECONDS
+    batch_job_reward_daily_limit: StrictInt = DEFAULT_BATCH_JOB_REWARD_DAILY_LIMIT
+    daily_checkin_min_gpu_hours: StrictInt = DEFAULT_DAILY_CHECKIN_MIN_GPU_HOURS
+    daily_checkin_max_gpu_hours: StrictInt = DEFAULT_DAILY_CHECKIN_MAX_GPU_HOURS
 
 
 def _model_values(model: BaseModel) -> dict:
@@ -725,7 +1036,12 @@ def update_settings(req: SettingsUpdate, admin=Depends(get_current_admin), db=De
     try:
         stored = asdict(load_settings(db))
         for key in list(updates):
-            if (key.startswith("reputation_") or key.startswith("batch_") or key == "max_containers") and key not in supplied:
+            if (
+                key.startswith("reputation_")
+                or key.startswith("batch_")
+                or key.startswith("daily_checkin_")
+                or key in ("max_containers", "default_monthly_gpu_hours")
+            ) and key not in supplied:
                 updates[key] = stored[key]
         values = SettingsValues(**updates)
         return save_settings(db, values)

@@ -490,9 +490,10 @@ def serialize_batch_job(
     )
 
 
-def emit_batch_job_notification(db, job: BatchJobModel) -> None:
+def emit_batch_job_notification(db, job: BatchJobModel, *, rewarded_gpu_hours: int = 0) -> None:
+    reward_suffix = f"同时获得 +{rewarded_gpu_hours} GPU 时本月配额奖励！" if rewarded_gpu_hours > 0 else ""
     event_map = {
-        "succeeded": ("batch_job_succeeded", "排队任务已完成", f"任务「{job.name}」已成功运行结束（退出码 0），结果已写入工作区目录 {job.output_dir}，容器环境已清理。"),
+        "succeeded": ("batch_job_succeeded", "排队任务已完成", f"任务「{job.name}」已成功运行结束（退出码 0），结果已写入工作区目录 {job.output_dir}，容器环境已清理。{reward_suffix}"),
         "failed": ("batch_job_failed", "排队任务运行失败", f"任务「{job.name}」运行失败（退出码 {job.exit_code if job.exit_code is not None else '未知'}）{f'：{job.error_message}' if job.error_message else ''}，日志与部分产出已保存至 {job.output_dir}，容器环境已清理。"),
         "timed_out": ("batch_job_timed_out", "排队任务已超时停止", f"任务「{job.name}」已超过运行时长上限被停止，日志与部分产出已保存至 {job.output_dir}，容器环境已清理。"),
         "cancelled": ("batch_job_cancelled", "排队任务已取消", f"任务「{job.name}」已被取消{f'（操作方：{job.cancelled_by}）' if job.cancelled_by else ''}。"),

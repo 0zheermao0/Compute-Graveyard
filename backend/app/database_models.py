@@ -24,6 +24,8 @@ class UserModel(Base):
     role = Column(String(16), default="user")  # user | admin
     created_at = Column(DateTime, default=datetime.now)
     reputation_score = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    group_id = Column(Integer, ForeignKey("user_groups.id", ondelete="SET NULL"), nullable=True, index=True)
+    monthly_gpu_hours_override = Column(Integer, nullable=True, default=None)
     max_gpus_per_user = Column(Integer, nullable=False, default=MAX_GPUS_PER_USER, server_default=text(str(MAX_GPUS_PER_USER)))
     max_memory_gb = Column(Integer, nullable=True, default=None)
     disk_quota_bytes = Column(BigInteger, nullable=False, default=DEFAULT_DISK_QUOTA_BYTES, server_default=text(str(DEFAULT_DISK_QUOTA_BYTES)))
@@ -40,6 +42,7 @@ class UserModel(Base):
     over_quota_since = synonym("disk_quota_exceeded_since")
     quota_blocked = synonym("disk_quota_blocked")
     containers = relationship("ContainerModel", back_populates="owner")
+    group = relationship("UserGroupModel", back_populates="users")
     personal_tokens = relationship("PersonalTokenModel", back_populates="owner", cascade="all, delete-orphan")
     passkeys = relationship("PasskeyModel", back_populates="owner", cascade="all, delete-orphan")
     passkey_challenges = relationship("PasskeyChallengeModel", back_populates="owner", cascade="all, delete-orphan")
@@ -279,4 +282,50 @@ class BatchJobModel(Base):
     finished_at = Column(DateTime, nullable=True)
     cancel_requested_at = Column(DateTime, nullable=True)
     cancelled_by = Column(String(64), nullable=True)
+
+
+class UserGroupModel(Base):
+    __tablename__ = "user_groups"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(64), unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=False, default="", server_default=text("''"))
+    monthly_gpu_hours = Column(Integer, nullable=False, default=700, server_default=text("700"))
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
+    updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now)
+    users = relationship("UserModel", back_populates="group")
+
+
+class GpuHourUsageSegmentModel(Base):
+    __tablename__ = "gpu_hour_usage_segments"
+    __table_args__ = (
+        Index("ix_gpu_usage_user_window", "user_id", "ended_at", "started_at"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    container_id = Column(Integer, nullable=True, index=True)
+    container_name = Column(String(128), nullable=False, default="", server_default=text("''"))
+    gpu_count = Column(Integer, nullable=False)
+    started_at = Column(DateTime, nullable=False, index=True)
+    ended_at = Column(DateTime, nullable=True, index=True)
+
+
+class GpuHourRewardModel(Base):
+    __tablename__ = "gpu_hour_rewards"
+    __table_args__ = (
+        Index("ix_gpu_rewards_user_month", "user_id", "month_key"),
+        Index("ix_gpu_rewards_user_source_date", "user_id", "source", "reward_date"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    month_key = Column(String(7), nullable=False, index=True)  # YYYY-MM
+    reward_date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    event_key = Column(String(128), unique=True, nullable=False)
+    source = Column(String(32), nullable=False)  # daily_checkin | batch_job_reward
+    amount_hours = Column(Integer, nullable=False)
+    batch_job_id = Column(Integer, nullable=True)
+    reason = Column(String(256), nullable=False, default="", server_default=text("''"))
+    created_at = Column(DateTime, nullable=False, default=datetime.now)
 

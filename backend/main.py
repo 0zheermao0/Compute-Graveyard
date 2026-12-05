@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.api import agent, auth, batch_jobs, dashboard, containers, admin, leases, workspace, personal, passkeys
+from app.api import agent, auth, batch_jobs, dashboard, containers, admin, gpu_hours, leases, workspace, personal, passkeys
 from app.config import CORS_ORIGINS, NODE_ROLE
 from app.database import create_default_admin, init_db
 
@@ -29,6 +29,7 @@ app.include_router(personal.router, prefix="/api/personal", tags=["个人 API"])
 app.include_router(dashboard.router, prefix="/api/dashboard", tags=["看板"])
 app.include_router(containers.router, prefix="/api/containers", tags=["容器"])
 app.include_router(leases.router, prefix="/api/leases", tags=["租期"])
+app.include_router(gpu_hours.router, prefix="/api/gpu-hours", tags=["GPU 时配额"])
 app.include_router(admin.router, prefix="/api/admin", tags=["管理员"])
 app.include_router(workspace.router, prefix="/api/workspace", tags=["工作区"])
 app.include_router(batch_jobs.router, prefix="/api/batch-jobs", tags=["排队任务"])
@@ -58,9 +59,23 @@ if static_dir.exists():
 async def startup():
     init_db()
     create_default_admin()
-    from app.scheduler import _recover_batch_jobs, _recover_pending_merges, start_scheduler
+    from app.scheduler import (
+        _reconcile_container_runtime_states,
+        _recover_batch_jobs,
+        _recover_pending_merges,
+        start_scheduler,
+    )
     _recover_pending_merges()
     _recover_batch_jobs()
+    _reconcile_container_runtime_states()
+    from app.database import SessionLocal
+    from app.gpu_hours_service import sync_running_container_segments
+    _db = SessionLocal()
+    try:
+        sync_running_container_segments(_db)
+        _db.commit()
+    finally:
+        _db.close()
     start_scheduler()
 
 

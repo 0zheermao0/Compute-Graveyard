@@ -30,17 +30,34 @@ def get_docker_client():
     return docker.from_env()
 
 
+SSH_CONTAINER_RESTART_POLICY = {"Name": "unless-stopped"}
+
+
+def _iter_container_port_bindings(container):
+    """汇总容器的运行时与持久化宿主机端口绑定（避免已退出容器的端口被新容器抢占）。"""
+    attrs = getattr(container, "attrs", None) or {}
+    for mapping in (
+        (attrs.get("NetworkSettings") or {}).get("Ports") or {},
+        (attrs.get("HostConfig") or {}).get("PortBindings") or {},
+    ):
+        for port, binds in mapping.items():
+            if not binds:
+                continue
+            for b in binds:
+                host_port = b.get("HostPort")
+                if host_port:
+                    yield port, int(host_port)
+
+
 def get_used_ssh_ports() -> set:
-    """获取已占用的 SSH 端口"""
+    """获取已占用的 SSH 端口（包含已停止/退出容器的预留端口）"""
     used = set()
     try:
         client = get_docker_client()
         for c in client.containers.list(all=True):
-            for port, binds in (c.attrs.get("NetworkSettings", {}).get("Ports") or {}).items():
-                if port == "22/tcp" and binds:
-                    for b in binds:
-                        if b.get("HostPort"):
-                            used.add(int(b["HostPort"]))
+            for port, host_port in _iter_container_port_bindings(c):
+                if port == "22/tcp":
+                    used.add(host_port)
     except DockerException as exc:
         raise RuntimeError("读取 Docker 端口占用失败") from exc
     return used
@@ -56,16 +73,13 @@ def allocate_ssh_port() -> Optional[int]:
 
 
 def get_used_host_ports() -> set:
-    """获取所有已占用的宿主机端口"""
+    """获取所有已占用的宿主机端口（包含已停止/退出容器的预留端口）"""
     used = set()
     try:
         client = get_docker_client()
         for c in client.containers.list(all=True):
-            for port, binds in (c.attrs.get("NetworkSettings", {}).get("Ports") or {}).items():
-                if binds:
-                    for b in binds:
-                        if b.get("HostPort"):
-                            used.add(int(b["HostPort"]))
+            for _, host_port in _iter_container_port_bindings(c):
+                used.add(host_port)
     except DockerException as exc:
         raise RuntimeError("读取 Docker 端口占用失败") from exc
     return used
@@ -165,6 +179,7 @@ def create_container(
             },
             mem_limit=f"{mem_limit_gb}g",
             shm_size="32g",
+            restart_policy=SSH_CONTAINER_RESTART_POLICY,
         )
         cid = container.id if hasattr(container, "id") else str(container) if container else None
         return (cid, ssh_password, extra_ports_map)
@@ -251,7 +266,7 @@ def merge_container_gpus(container_id: str, name: str, username: str, old_gpu_id
     if any(m.get("Destination") == "/datasets" and (m.get("Source") != str(PUBLIC_DATASETS) or m.get("RW")) for m in mounts):
         raise RuntimeError("公共数据集挂载不符合只读配置")
     unsupported = ("CapAdd", "CapDrop", "Devices", "SecurityOpt", "Tmpfs", "ExtraHosts", "Dns", "DnsSearch", "DnsOptions", "Ulimits", "GroupAdd", "Sysctls", "Links", "VolumesFrom", "Mounts", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "CpusetCpus", "ReadonlyRootfs", "AutoRemove", "PublishAllPorts", "OomKillDisable", "CgroupParent", "MemoryReservation", "OomScoreAdj", "Init")
-    if host.get("NetworkMode") not in {"default", "bridge"} or host.get("Privileged") or any(host.get(key) for key in unsupported) or host.get("Runtime") not in {None, "", "runc"} or host.get("PidMode") or host.get("IpcMode") not in {None, "private", ""} or host.get("RestartPolicy", {}).get("Name") not in {None, "", "no"}:
+    if host.get("NetworkMode") not in {"default", "bridge"} or host.get("Privileged") or any(host.get(key) for key in unsupported) or host.get("Runtime") not in {None, "", "runc"} or host.get("PidMode") or host.get("IpcMode") not in {None, "private", ""} or host.get("RestartPolicy", {}).get("Name") not in {None, "", "no", "unless-stopped"}:
         raise RuntimeError("目标容器包含不受支持的运行设置")
     bindings = host.get("PortBindings") or {}
     expected = {"22/tcp": int(ssh_port), **{f"{int(k)}/tcp": int(v) for k, v in extra_ports.items()}}
@@ -288,6 +303,7 @@ def merge_container_gpus(container_id: str, name: str, username: str, old_gpu_id
             shm_size=int(host.get("ShmSize") or 0) or "32g",
             working_dir=config.get("WorkingDir") or None, user=config.get("User") or None,
             command=config.get("Cmd") or None, entrypoint=config.get("Entrypoint") or None,
+            restart_policy=SSH_CONTAINER_RESTART_POLICY,
         )
         replacement.start()
         replacement.reload()
@@ -350,11 +366,56 @@ def is_managed_container(container_id: str) -> Optional[bool]:
         return False
 
 
-def stop_container(container_id: str) -> bool:
-    """停止容器"""
+def ensure_container_restart_policy(container_id: str, policy_name: str = "unless-stopped") -> bool:
+    """确保容器的 Docker 重启策略与目标一致（不中断运行中的容器）。"""
     try:
         client = get_docker_client()
         c = client.containers.get(container_id)
+        current = ((getattr(c, "attrs", None) or {}).get("HostConfig") or {}).get("RestartPolicy", {}).get("Name") or ""
+        if current == policy_name:
+            return True
+        if hasattr(c, "update"):
+            c.update(restart_policy={"Name": policy_name})
+        return True
+    except (NotFound, DockerException):
+        return False
+
+
+def start_container(container_id: str) -> Dict[str, Any]:
+    """恢复启动已退出的 SSH 容器，并确保设置 unless-stopped 重启策略。"""
+    try:
+        client = get_docker_client()
+        c = client.containers.get(container_id)
+        if hasattr(c, "update"):
+            try:
+                c.update(restart_policy=SSH_CONTAINER_RESTART_POLICY)
+            except DockerException:
+                pass
+        if hasattr(c, "reload"):
+            c.reload()
+        if getattr(c, "status", None) != "running":
+            c.start()
+            if hasattr(c, "reload"):
+                c.reload()
+        if getattr(c, "status", None) == "running":
+            return {"status": "running"}
+        return {"status": "error", "error": f"容器启动后状态为 {getattr(c, 'status', 'unknown')}"}
+    except NotFound:
+        return {"status": "not_found"}
+    except DockerException as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def stop_container(container_id: str) -> bool:
+    """停止容器并关闭自动重启策略，防止显式停止的容器在宿主机重启后被误拉起。"""
+    try:
+        client = get_docker_client()
+        c = client.containers.get(container_id)
+        if hasattr(c, "update"):
+            try:
+                c.update(restart_policy={"Name": "no"})
+            except DockerException:
+                pass
         c.stop()
         return True
     except NotFound:

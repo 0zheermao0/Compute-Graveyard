@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { fetcher } from "../api/client";
 import { fetchApplicationPolicy } from "../api/applicationPolicy";
+import { fetchMyGpuHours, type GpuHoursSummary } from "../api/gpuHours";
 import "./MyContainers.css";
 
 const PORT_LABELS: Record<string, string> = { 8888: "Jupyter", 6006: "TensorBoard", 8080: "Code Server" };
@@ -108,6 +109,8 @@ export default function MyContainers() {
   const [error, setError] = useState("");
   const [renewing, setRenewing] = useState<number | null>(null);
   const [gpuRenewAllowed, setGpuRenewAllowed] = useState(false);
+  const [gpuHours, setGpuHours] = useState<GpuHoursSummary | null>(null);
+  const gpuHoursExhausted = Boolean(gpuHours && !gpuHours.exempt && gpuHours.exhausted);
 
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
   const pushToast = (msg: string, type: ToastType = "info") => {
@@ -124,10 +127,14 @@ export default function MyContainers() {
 
   const load = async () => {
     try {
-      const data = await fetcher<Container[]>("/containers/my");
+      const [data, policy, hours] = await Promise.all([
+        fetcher<Container[]>("/containers/my"),
+        fetchApplicationPolicy(),
+        fetchMyGpuHours().catch(() => null),
+      ]);
       setContainers(data);
-      const policy = await fetchApplicationPolicy();
       setGpuRenewAllowed(policy.gpu_renew_allowed);
+      setGpuHours(hours);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : "加载失败");
@@ -138,10 +145,16 @@ export default function MyContainers() {
 
   useEffect(() => { load(); }, []);
 
-  const canRenew = (c: Container) => {
-    if (c.status !== "running" || (c.gpu_ids.trim() && !gpuRenewAllowed)) return false;
+  const inRenewWindow = (c: Container) => {
+    if (c.status !== "running") return false;
     const delta = (new Date(c.expires_at).getTime() - Date.now()) / (1000 * 3600);
     return delta > 0 && delta <= 24;
+  };
+
+  const canRenew = (c: Container) => {
+    if (!inRenewWindow(c)) return false;
+    if (c.gpu_ids.trim() && (!gpuRenewAllowed || gpuHoursExhausted)) return false;
+    return true;
   };
 
   const handleRenew = async (id: number) => {
@@ -182,6 +195,7 @@ export default function MyContainers() {
     if (container.status === "pending_share_approval") return "待使用者同意";
     if (container.status === "share_rejected") return "共用申请被拒绝";
     if (container.status === "stopped" && container.stop_reason === "disk_quota") return "空间超限停止";
+    if (container.status === "stopped" && container.stop_reason === "runtime_sync_failed") return "异常停止";
     if (container.status === "stopped") return "已停止";
     return "已清理";
   };
@@ -297,7 +311,7 @@ export default function MyContainers() {
                         复制 SSH
                       </button>
                     )}
-                    {canRenew(c) && (
+                    {canRenew(c) ? (
                       <button
                         className="btn btn-frosted btn-sm renew-btn"
                         onClick={() => handleRenew(c.id)}
@@ -305,6 +319,17 @@ export default function MyContainers() {
                       >
                         {renewing === c.id ? "续租中…" : "续租"}
                       </button>
+                    ) : (
+                      inRenewWindow(c) && c.gpu_ids.trim() && gpuHoursExhausted && (
+                        <button
+                          type="button"
+                          className="btn btn-frosted btn-sm"
+                          disabled
+                          title="本月 GPU 时配额已耗尽，无法续租 GPU 容器。可通过每日签到或完成排队式 GPU 任务获取配额。"
+                        >
+                          配额已耗尽
+                        </button>
+                      )
                     )}
                     <button
                       className="btn btn-frosted btn-sm btn-danger-soft"

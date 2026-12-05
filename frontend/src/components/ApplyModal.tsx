@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { fetcher } from "../api/client";
 import { fetchApplicationPolicy, type ApplicationPolicy } from "../api/applicationPolicy";
+import { fetchMyGpuHours, formatGpuHours, type GpuHoursSummary } from "../api/gpuHours";
 import type { DashboardNode } from "../pages/Dashboard";
 import "./ApplyModal.css";
 
@@ -136,6 +137,8 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
   const [policy, setPolicy] = useState<ApplicationPolicy | null>(null);
   const [policyError, setPolicyError] = useState("");
   const [policyAttempt, setPolicyAttempt] = useState(0);
+  const [gpuHours, setGpuHours] = useState<GpuHoursSummary | null>(null);
+  const gpuHoursExhausted = Boolean(gpuHours && !gpuHours.exempt && gpuHours.exhausted);
   const maxLeaseDays = policy ? (cpuOnly ? policy.cpu_max_lease_days : policy.gpu_max_lease_days) : 0;
 
   useEffect(() => {
@@ -147,6 +150,16 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
     }).catch(() => {
       if (active) setPolicyError("使用期限加载失败，请重试");
     });
+    fetchMyGpuHours().then((summary) => {
+      if (!active) return;
+      setGpuHours(summary);
+      if (!summary.exempt && summary.exhausted) {
+        applyModeChanged.current = true;
+        setApplyMode("new");
+        setCpuOnly(true);
+        setSelected([]);
+      }
+    }).catch(() => {});
     return () => { active = false; };
   }, [policyAttempt]);
 
@@ -538,9 +551,14 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
             {!modeExpanded && <p className="apply-section-summary">已选：{merging ? "合并至已有容器" : "新建容器"}</p>}
             <div id="apply-mode-options" hidden={!modeExpanded} className="placement-options apply-mode-options" role="group" aria-label="申请方式">
               <button type="button" className={applyMode === "new" ? "active" : ""} aria-pressed={applyMode === "new"} onClick={() => setMode("new")}>新建容器<small>独立计算环境</small></button>
-              <button type="button" className={merging ? "active" : ""} aria-pressed={merging} onClick={() => setMode("merge")}>合并至已有容器<small>追加 GPU 资源</small></button>
+              <button type="button" className={merging ? "active" : ""} aria-pressed={merging} disabled={gpuHoursExhausted} title={gpuHoursExhausted ? "本月 GPU 时配额已耗尽，无法合并 GPU" : undefined} onClick={() => setMode("merge")}>合并至已有容器<small>{gpuHoursExhausted ? "本月 GPU 时已耗尽" : "追加 GPU 资源"}</small></button>
             </div>
           </section>
+          {gpuHoursExhausted && (
+            <div className="form-error" role="alert" style={{ marginBottom: "0.9rem" }}>
+              本月 GPU 时配额已耗尽（已用 {formatGpuHours(gpuHours!.used_hours)} / 总计 {formatGpuHours(gpuHours!.total_quota_hours)} GPU时），无法申请新 GPU 容器或合并 GPU；仍可申请纯 CPU 容器，或通过每日签到 / 完成排队式 GPU 任务获取配额。
+            </div>
+          )}
           {(merging || isMaster) && <section className="apply-section" aria-labelledby="apply-node-title">
             <div className="apply-section-heading"><span className="apply-step">02</span><div className="apply-section-description"><h3 id="apply-node-title">{merging ? "目标容器与节点" : "运行节点"}</h3><p>{merging ? "GPU 将添加至原容器所在节点。" : "选择由系统调度，或锁定某台节点。"}</p></div><button ref={nodeToggleRef} type="button" className="apply-section-toggle" aria-expanded={nodeExpanded} aria-controls="apply-node-options" disabled={nodeExpanded && (merging ? !targetId : placementMode === "specific" && !nodeId)} onClick={() => setNodeExpanded((open) => !open)}>{nodeExpanded ? "收起" : "展开修改"}</button></div>
             {!nodeExpanded && <p className="apply-section-summary">已选：{merging ? target ? `合并至 ${target.name} · ${placementSummary}` : "待选择目标容器" : placementMode === "auto" ? "自动调度" : placementMode === "local" ? `本机节点 · ${placementSummary}` : `指定节点 · ${placementSummary}`}</p>}
@@ -573,8 +591,8 @@ export default function ApplyModal({ gpuSharing, nodes, isMaster, onClose, onSuc
           <section className="apply-section" aria-labelledby="apply-resource-title">
             <div className="apply-section-heading"><span className="apply-step">{merging || isMaster ? "03" : "02"}</span><div><h3 id="apply-resource-title">计算资源</h3><p>{merging ? "选择要追加的 GPU。" : "按需选择 GPU，也可使用纯 CPU 环境。"}</p></div></div>
             {!isMaster && localUnavailable && <p className="form-error" role="alert">本机节点当前不可用，暂无法申请容器。</p>}
-            {!merging && <div className="form-group"><label className="checkbox-label"><input type="checkbox" checked={cpuOnly} onChange={(e) => { setCpuOnly(e.target.checked); setMemEdited(false); }} />纯 CPU 容器（无 GPU）</label></div>}
-            {(merging || !cpuOnly) && <div className="form-group">
+            {!merging && <div className="form-group"><label className="checkbox-label"><input type="checkbox" checked={gpuHoursExhausted ? true : cpuOnly} disabled={gpuHoursExhausted} onChange={(e) => { setCpuOnly(e.target.checked); setMemEdited(false); }} />纯 CPU 容器（无 GPU）{gpuHoursExhausted ? "（GPU 时配额已耗尽，仅支持纯 CPU）" : ""}</label></div>}
+            {(merging || !cpuOnly) && !gpuHoursExhausted && <div className="form-group">
               <div className="apply-field-heading"><span id="apply-gpu-label">选择 GPU（可多选）</span><span className="apply-count">已选 {selected.length} · 可选 {availableGpuCount}</span></div>
               <p className="modal-hint gpu-share-hint">{merging ? "可选择目标容器尚未分配的 GPU；满额但本人已占用的卡也可申请。共用 GPU 需等待占用者同意，实际可用性以提交结果为准。" : isMaster ? "自动调度仅选择远端空闲 GPU；指定远端节点可申请共用已验证且未满额的 Worker 本地容器占用 GPU，需在 Worker 系统同意；未知或混合占用不可选。" : "选择本机可用 GPU；已占用的卡可能需要等待占用者同意共用。"}</p>
               {policy && !policy.gpu_share_allowed && <p className="modal-hint">当前仅支持申请空闲 GPU，不支持共用申请。</p>}
