@@ -3,6 +3,7 @@ import {
   UsersRound,
   FolderKanban,
   Boxes,
+  Cpu,
   Server,
   SlidersHorizontal,
   ShieldCheck,
@@ -377,7 +378,7 @@ function ConfirmDialog({
 
 export default function Admin() {
   const [activeModule, setActiveModule] = useState<
-    "users" | "groups" | "containers" | "nodes" | "policies"
+    "users" | "groups" | "containers" | "gpu-modes" | "nodes" | "policies"
   >("users");
   const [userGroups, setUserGroups] = useState<UserGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(true);
@@ -445,7 +446,6 @@ export default function Admin() {
   );
   const [quotaRefreshing, setQuotaRefreshing] = useState<number | null>(null);
   const [isMaster, setIsMaster] = useState(false);
-  const [nodeRole, setNodeRole] = useState<string>("standalone");
   const [nodes, setNodes] = useState<ComputeNode[]>([]);
   const [nodeInventories, setNodeInventories] = useState<
     Record<string, NodeInventoryResult>
@@ -729,7 +729,6 @@ export default function Admin() {
     fetcher<{ role: string }>("/health")
       .then((health) => {
         if (!active) return;
-        setNodeRole(health.role || "standalone");
         if (health.role !== "master") return;
         setIsMaster(true);
         loadNodes().catch((e) => {
@@ -1354,12 +1353,18 @@ export default function Admin() {
       description: "运行状态与生命周期",
       icon: Boxes,
     },
-    ...(nodeRole !== "worker"
+    {
+      id: "gpu-modes",
+      title: "显卡模式",
+      description: "抢占式 SSH / 排队任务",
+      icon: Cpu,
+    },
+    ...(isMaster
       ? [
           {
             id: "nodes",
-            title: isMaster ? "节点与显卡" : "显卡模式",
-            description: isMaster ? "节点调度与单卡模式" : "抢占式 SSH / 排队任务",
+            title: "计算节点",
+            description: "多节点注册与调度",
             icon: Server,
           },
         ]
@@ -1460,10 +1465,12 @@ export default function Admin() {
         ))}
       </nav>
       <div className="admin-module-content">
-        <div id="admin-nodes" hidden={activeModule !== "nodes" || nodeRole === "worker"}>
-          {nodeRole !== "worker" && <AdminGpuModesPanel onToast={pushToast} onConfirm={askConfirm} />}
+        <div id="admin-gpu-modes" hidden={activeModule !== "gpu-modes"}>
+          <AdminGpuModesPanel onToast={pushToast} onConfirm={askConfirm} />
+        </div>
+        <div id="admin-nodes" hidden={activeModule !== "nodes" || !isMaster}>
           {isMaster && (
-            <section className="admin-section" style={{ marginTop: "1.25rem" }}>
+            <section className="admin-section">
               <div className="admin-module-heading">
                 <div>
                   <h2>计算节点</h2>
@@ -2881,7 +2888,7 @@ export default function Admin() {
               </div>
             )}
           </section>
-          {nodeRole !== "worker" && <AdminBatchJobsPanel onToast={pushToast} onConfirm={askConfirm} />}
+          <AdminBatchJobsPanel onToast={pushToast} onConfirm={askConfirm} />
         </div>
       </div>
     </div>

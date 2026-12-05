@@ -40,6 +40,15 @@ def get_node_gpu_modes(db, node_id: str) -> dict[int, str]:
     return modes
 
 
+def get_node_gpu_mode_timestamps(db, node_id: str) -> dict[int, datetime]:
+    rows = db.query(GpuModeModel).filter(GpuModeModel.node_id == node_id).all()
+    return {
+        int(row.gpu_index): row.updated_at
+        for row in rows
+        if row.updated_at is not None
+    }
+
+
 def get_gpu_mode(db, node_id: str, gpu_index: int) -> str:
     row = db.query(GpuModeModel).filter(
         GpuModeModel.node_id == node_id,
@@ -186,7 +195,10 @@ def reject_pending_shares_for_batch_gpu(db, node_id: str, gpu_index: int) -> int
 
 
 def sync_worker_gpu_modes_if_drifted(db, node: ComputeNodeModel, inventory: dict | None) -> None:
-    """若 Worker 上报的 gpu_modes 与 Master 权威配置不一致，主动推送同步修复漂移。"""
+    """双向对齐 Master 与 Worker 的 GPU 模式配置（支持 Worker 管理员自行调整本地模式）：
+    - 若 Worker 上报了更新的 updated_at（或 Master 尚未记录而 Worker 已有显式配置），Master 采纳 Worker 最新配置；
+    - 若 Master 的 updated_at 更新，则由 Master 推送同步至 Worker。
+    """
     if NODE_ROLE != "master" or node.id == NODE_ID or not inventory or not node.base_url or not node.agent_token:
         return
     reported_raw = inventory.get("gpu_modes")
@@ -196,16 +208,55 @@ def sync_worker_gpu_modes_if_drifted(db, node: ComputeNodeModel, inventory: dict
     for k, v in reported_raw.items():
         if str(k).isdigit() and v in VALID_GPU_MODES:
             reported[int(k)] = v
-    authoritative = get_node_gpu_modes(db, node.id)
+
+    reported_ts_raw = inventory.get("gpu_mode_updated_at")
+    reported_ts: dict[int, datetime] = {}
+    if isinstance(reported_ts_raw, dict):
+        for k, v in reported_ts_raw.items():
+            if str(k).isdigit() and isinstance(v, str):
+                try:
+                    reported_ts[int(k)] = datetime.fromisoformat(v)
+                except ValueError:
+                    pass
+
+    master_rows = {
+        int(row.gpu_index): row
+        for row in db.query(GpuModeModel).filter(GpuModeModel.node_id == node.id).all()
+    }
     gpu_indices = {int(g["index"]) for g in inventory.get("gpus", []) if isinstance(g, dict) and "index" in g}
-    all_indices = gpu_indices | set(authoritative) | set(reported)
-    expected = {idx: authoritative.get(idx, GPU_MODE_PREEMPTIVE_SSH) for idx in all_indices}
-    actual = {idx: reported.get(idx, GPU_MODE_PREEMPTIVE_SSH) for idx in all_indices}
-    if expected != actual:
+    all_indices = gpu_indices | set(master_rows) | set(reported)
+
+    adopt_from_worker: dict[int, str] = {}
+    push_to_worker: dict[int, str] = {}
+
+    for idx in all_indices:
+        m_row = master_rows.get(idx)
+        m_mode = m_row.mode if (m_row and m_row.mode in VALID_GPU_MODES) else GPU_MODE_PREEMPTIVE_SSH
+        w_mode = reported.get(idx, GPU_MODE_PREEMPTIVE_SSH)
+        if m_mode == w_mode:
+            continue
+        m_ts = m_row.updated_at if m_row else None
+        w_ts = reported_ts.get(idx)
+        # Worker 显式修改且时间更新（或 Master 尚无记录而 Worker 有显式记录）时，Master 采纳 Worker 侧配置
+        if w_ts is not None and (m_ts is None or w_ts > m_ts):
+            adopt_from_worker[idx] = w_mode
+        elif m_row is None and idx in reported:
+            adopt_from_worker[idx] = w_mode
+        else:
+            push_to_worker[idx] = m_mode
+
+    if adopt_from_worker:
+        for idx, mode in adopt_from_worker.items():
+            row = upsert_gpu_mode_row(db, node.id, idx, mode)
+            if idx in reported_ts:
+                row.updated_at = reported_ts[idx]
+        db.commit()
+
+    if push_to_worker:
+        final_modes = get_node_gpu_modes(db, node.id)
+        payload = {str(idx): final_modes.get(idx, GPU_MODE_PREEMPTIVE_SSH) for idx in all_indices}
         try:
-            RemoteAgentClient(node.base_url, node.agent_token).sync_gpu_modes(
-                {str(k): v for k, v in expected.items()}
-            )
+            RemoteAgentClient(node.base_url, node.agent_token).sync_gpu_modes(payload)
         except RemoteAgentError:
             logger.warning("同步 Worker %s GPU 模式漂移失败", node.id)
 

@@ -9,6 +9,7 @@ from app.docker_service import allocate_ssh_port, create_container, get_gpu_info
 from app.gpu_mode_service import (
     active_batch_jobs_by_gpu,
     find_batch_mode_gpus,
+    get_node_gpu_mode_timestamps,
     get_node_gpu_modes,
     runtime_batch_gpu_ids,
     sync_worker_gpu_modes_if_drifted,
@@ -103,6 +104,7 @@ def local_inventory(db) -> dict:
     gpus = get_gpu_info()
     containers = managed
     gpu_modes = {str(k): v for k, v in get_node_gpu_modes(db, NODE_ID).items()}
+    gpu_mode_updated_at = {str(k): ts.isoformat() for k, ts in get_node_gpu_mode_timestamps(db, NODE_ID).items()}
     return {
         "node_id": NODE_ID,
         "node_name": NODE_NAME,
@@ -111,6 +113,7 @@ def local_inventory(db) -> dict:
         "role": NODE_ROLE,
         "gpus": gpus,
         "gpu_modes": gpu_modes,
+        "gpu_mode_updated_at": gpu_mode_updated_at,
         "system_load": get_system_load(),
         "containers": containers,
         "owners": verified_owners(db, NODE_ID, managed),

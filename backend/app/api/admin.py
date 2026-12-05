@@ -61,6 +61,7 @@ from app.config import (
     MAX_CONTAINER_MEMORY_GB,
     MAX_REPUTATION_SCORE,
     NODE_ID,
+    NODE_NAME,
     NODE_ROLE,
 )
 from app.gpu_hours_service import (
@@ -69,7 +70,7 @@ from app.gpu_hours_service import (
     close_container_gpu_segment,
     get_user_gpu_hours_summary,
 )
-from app.node_service import aggregate_inventories, inventory_for_node, node_response, normalize_public_host, stop_on_node
+from app.node_service import aggregate_inventories, inventory_for_node, local_inventory, node_response, normalize_public_host, stop_on_node
 from app.remote_agent import RemoteAgentClient, RemoteAgentError, normalize_agent_base_url
 from app.quota_service import quota_status, quota_status_payload, refresh_user_quota
 
@@ -216,9 +217,31 @@ def nodes_inventory(admin=Depends(get_current_admin), db=Depends(get_db)):
 
 @router.get("/gpu-modes")
 def list_gpu_modes(admin=Depends(get_current_admin), db=Depends(get_db)):
-    """查询各节点所有 GPU 的分配模式（抢占式 SSH / 排队式任务）、排空状态与当前负载。"""
-    _require_master()
-    items = aggregate_inventories(db, enabled_only=False)
+    """查询各节点所有 GPU 的分配模式（抢占式 SSH / 排队式任务）、排空状态与当前负载。
+    Master 可查看全部节点；Standalone 与 Worker 管理本机显卡模式。
+    """
+    if NODE_ROLE == "master":
+        items = aggregate_inventories(db, enabled_only=False)
+    else:
+        local_node = db.query(ComputeNodeModel).filter(ComputeNodeModel.id == NODE_ID).first()
+        node_info = (
+            node_response(local_node)
+            if local_node
+            else {
+                "id": NODE_ID,
+                "name": NODE_NAME,
+                "base_url": "",
+                "public_host": "",
+                "enabled": True,
+                "schedulable": True,
+                "is_local": True,
+            }
+        )
+        try:
+            inv = local_inventory(db)
+            items = [{"node": node_info, "online": True, "inventory": inv, "error": None}]
+        except RuntimeError as exc:
+            items = [{"node": node_info, "online": False, "inventory": None, "error": str(exc)}]
     queued_jobs = db.query(BatchJobModel).filter(BatchJobModel.status == "queued").all()
     result = []
     for item in items:
@@ -290,14 +313,18 @@ def update_gpu_mode(
     db=Depends(get_db),
 ):
     """切换单张 GPU 的分配模式（支持平滑排空 Drain 与远端 Worker 同步）。"""
-    _require_master()
+    if NODE_ROLE != "master" and node_id != NODE_ID:
+        raise HTTPException(status_code=403, detail="当前节点仅允许管理本机显卡模式")
     if gpu_index < 0:
         raise HTTPException(status_code=400, detail="GPU 索引必须是非负整数")
     node = db.query(ComputeNodeModel).filter(ComputeNodeModel.id == node_id).first()
     if not node:
-        raise HTTPException(status_code=404, detail="节点不存在")
+        if node_id == NODE_ID:
+            node = ComputeNodeModel(id=NODE_ID, name=NODE_NAME, enabled=True, schedulable=True)
+        else:
+            raise HTTPException(status_code=404, detail="节点不存在")
     try:
-        inv = inventory_for_node(db, node)
+        inv = local_inventory(db) if node.id == NODE_ID else inventory_for_node(db, node)
     except (RemoteAgentError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=f"无法连接节点获取 GPU 列表: {exc}") from exc
     try:
@@ -316,7 +343,6 @@ def admin_list_batch_jobs(
     admin=Depends(get_current_admin),
     db=Depends(get_db),
 ):
-    _require_master()
     query = db.query(BatchJobModel)
     if status:
         query = query.filter(BatchJobModel.status == status)
@@ -333,7 +359,6 @@ def admin_list_batch_jobs(
 
 @router.post("/batch-jobs/{job_id}/cancel")
 def admin_cancel_batch_job(job_id: int, admin=Depends(get_current_admin), db=Depends(get_db)):
-    _require_master()
     job = db.query(BatchJobModel).filter(BatchJobModel.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="排队任务不存在")

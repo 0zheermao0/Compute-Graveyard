@@ -246,3 +246,58 @@ def test_worker_agent_enforces_synced_batch_gpu_mode(monkeypatch):
     )
     assert r_create.status_code == 409
     assert "排队任务模式" in r_create.json()["detail"]
+
+
+def test_worker_admin_can_manage_local_gpu_modes_and_master_adopts_newer_worker_change(monkeypatch):
+    client, db, state, admin_user, _, _ = _make_env(monkeypatch, role="worker", node_id="worker-1")
+    fake_gpus = [
+        {"index": 0, "name": "RTX 4090", "memory_used_mb": 0, "memory_total_mb": 24576, "memory_percent": 0.0, "temperature": 35, "utilization": 0},
+        {"index": 1, "name": "RTX 4090", "memory_used_mb": 0, "memory_total_mb": 24576, "memory_percent": 0.0, "temperature": 35, "utilization": 0},
+    ]
+    monkeypatch.setattr("app.node_service.get_gpu_info", lambda: fake_gpus)
+    monkeypatch.setattr("app.node_service.list_managed_containers", lambda: [])
+    monkeypatch.setattr("app.node_service.get_system_load", lambda: {"cpu_percent": 1.0, "memory_used_gb": 1.0, "memory_total_gb": 64.0, "memory_percent": 1.5, "disk_free_gb": 500.0, "disk_total_gb": 1000.0})
+
+    # Worker 管理员可查看本机显卡模式
+    res = client.get("/api/admin/gpu-modes")
+    assert res.status_code == 200
+    assert len(res.json()) == 1
+    assert res.json()[0]["node"]["id"] == "worker-1"
+    assert [g["mode"] for g in res.json()[0]["gpus"]] == ["preemptive_ssh", "preemptive_ssh"]
+
+    # Worker 管理员可自行切换本机 GPU 1 为排队任务模式
+    upd = client.put("/api/admin/nodes/worker-1/gpus/1/mode", json={"mode": "queued_batch"})
+    assert upd.status_code == 200
+    assert upd.json()["mode"] == "queued_batch"
+    assert db.query(GpuModeModel).filter_by(node_id="worker-1", gpu_index=1).one().mode == "queued_batch"
+
+    # Worker 管理员不能越权修改其他节点
+    forbidden = client.put("/api/admin/nodes/other-node/gpus/0/mode", json={"mode": "queued_batch"})
+    assert forbidden.status_code == 403
+
+    # Master 轮询收到 Worker 上报的更新时间戳时，应采纳 Worker 本地设置而不回写覆盖
+    from app import gpu_mode_service
+    from app.node_service import local_inventory
+    worker_inv = local_inventory(db)
+    assert worker_inv["gpu_modes"]["1"] == "queued_batch"
+    assert "1" in worker_inv["gpu_mode_updated_at"]
+
+    # 模拟 Master 数据库独立视图
+    m_client, m_db, _, _, _, _ = _make_env(monkeypatch, role="master", node_id="master-1")
+    w_node = ComputeNodeModel(
+        id="worker-1",
+        name="Worker 1",
+        base_url="http://10.0.0.2:9000",
+        public_host="10.0.0.2",
+        agent_token="tok",
+        enabled=True,
+        schedulable=True,
+    )
+    m_db.add(w_node)
+    m_db.commit()
+
+    pushed = []
+    monkeypatch.setattr(RemoteAgentClient, "sync_gpu_modes", lambda self, modes: pushed.append(modes) or {"ok": True})
+    gpu_mode_service.sync_worker_gpu_modes_if_drifted(m_db, w_node, worker_inv)
+    assert pushed == []
+    assert m_db.query(GpuModeModel).filter_by(node_id="worker-1", gpu_index=1).one().mode == "queued_batch"

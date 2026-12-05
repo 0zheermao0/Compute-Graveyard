@@ -34,8 +34,8 @@ router = APIRouter()
 
 
 def _require_batch_capable_role() -> None:
-    if NODE_ROLE not in {"standalone", "master"}:
-        raise HTTPException(status_code=403, detail="当前节点为 Worker 角色，请在主节点提交和管理排队任务")
+    if NODE_ROLE not in {"standalone", "master", "worker"}:
+        raise HTTPException(status_code=403, detail="当前节点角色不支持排队任务")
 
 
 def _get_job_or_404(db, job_id: int) -> BatchJobModel:

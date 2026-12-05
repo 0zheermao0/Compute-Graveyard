@@ -472,8 +472,8 @@ def _dispatch_queued_jobs(db) -> None:
 
 
 def tick_batch_jobs(db) -> None:
-    """执行一次完整的排队任务调度与状态回收周期（仅在 standalone/master 运行）。"""
-    if NODE_ROLE not in {"standalone", "master"}:
+    """执行一次完整的排队任务调度与状态回收周期（支持 standalone/master/worker 本机队列）。"""
+    if NODE_ROLE not in {"standalone", "master", "worker"}:
         return
     _reconcile_active_jobs(db)
     _dispatch_queued_jobs(db)
@@ -481,6 +481,6 @@ def tick_batch_jobs(db) -> None:
 
 def recover_batch_jobs(db) -> None:
     """服务启动时恢复中断在 starting/finalizing 状态的批量任务。"""
-    if NODE_ROLE not in {"standalone", "master"}:
+    if NODE_ROLE not in {"standalone", "master", "worker"}:
         return
     _reconcile_active_jobs(db)

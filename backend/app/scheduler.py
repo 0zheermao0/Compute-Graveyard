@@ -721,7 +721,7 @@ def _reconcile_pending_remote_shares():
 
 
 def _tick_batch_jobs():
-    if NODE_ROLE not in {"standalone", "master"}:
+    if NODE_ROLE not in {"standalone", "master", "worker"}:
         return
     from app.batch_scheduler import tick_batch_jobs
     db = None
@@ -744,7 +744,7 @@ def _tick_batch_jobs():
 
 
 def _recover_batch_jobs():
-    if NODE_ROLE not in {"standalone", "master"}:
+    if NODE_ROLE not in {"standalone", "master", "worker"}:
         return
     from app.batch_scheduler import recover_batch_jobs
     db = None
@@ -999,7 +999,7 @@ def start_scheduler():
     scheduler.add_job(_reclaim_idle_gpu_containers, IntervalTrigger(minutes=5), id="idle-gpu-reclaim", max_instances=1, coalesce=True)
     scheduler.add_job(_recover_pending_merges, IntervalTrigger(minutes=5), id="recover-gpu-merges", max_instances=1, coalesce=True)
     scheduler.add_job(_reconcile_container_runtime_states, IntervalTrigger(minutes=1), id="reconcile-containers", max_instances=1, coalesce=True)
-    if NODE_ROLE in {"standalone", "master"}:
+    if NODE_ROLE in {"standalone", "master", "worker"}:
         scheduler.add_job(_tick_batch_jobs, IntervalTrigger(seconds=10), id="batch-jobs-tick", max_instances=1, coalesce=True)
     if NODE_ROLE == "master":
         scheduler.add_job(_reconcile_pending_remote_shares, IntervalTrigger(minutes=1), id="reconcile-remote-shares", max_instances=1, coalesce=True)

@@ -162,7 +162,6 @@ export default function Dashboard() {
   const [error, setError] = useState("");
   const [showApply, setShowApply] = useState(false);
   const [isMaster, setIsMaster] = useState(false);
-  const [nodeRole, setNodeRole] = useState<string>("standalone");
   const [rankCategory, setRankCategory] = useState<RankingCategory>("gpu");
   const [rankPeriod, setRankPeriod] = useState<"weekly" | "monthly">("weekly");
   const [rankHovered, setRankHovered] = useState(false);
@@ -313,7 +312,6 @@ export default function Dashboard() {
     fetcher<{ role: string }>("/health").then((health) => {
       if (active) {
         setIsMaster(health.role === "master");
-        setNodeRole(health.role || "standalone");
       }
     }).catch(() => {
       if (active) setIsMaster(false);
@@ -429,7 +427,7 @@ export default function Dashboard() {
               )}
             </div>
           )}
-          {nodeRole !== "worker" && dashboardNodes.some((n) => (n.queued_batch_gpu_count ?? 0) > 0) && (
+          {dashboardNodes.some((n) => (n.queued_batch_gpu_count ?? 0) > 0) && (
             <button
               className="btn btn-frosted"
               onClick={() => navigate("/jobs?new=1")}
